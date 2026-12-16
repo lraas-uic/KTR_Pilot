@@ -1,0 +1,139 @@
+---
+title: "04 - Functional Prep (HUMAnN pathway table for Fig 3B/3D)"
+output: html_notebook
+---
+
+Replaces the parts of `EnzymeAnalysis_unstrat.Rmd` that 05 actually needs.
+`Functional_Raw.Rmd` and `PathwayAnalysis.Rmd` do **not** feed any figure and are retired.
+
+Requires: HUMAnN CPM tables in `Output/Functional_Tables/`
+(`ec_named_B1/B2.tsv`, `pathabundance_cpm_B1/B2.tsv`) and `phyloseq_metadata3.csv` (from 02).
+
+Produces: `Output/Functional_Tables/pathways_table_filt.csv` (read by 05)
+
+> **Replicated exactly on purpose.** The pathway sample set is the intersection of
+> (a) pathway samples with both V1 and V3, and (b) samples in the *older* `ec_named_B1/B2` enzyme
+> tables matched to paired metadata. The >= 100 CPM filter is computed on that set.
+> In 05, samples not in the enzyme-filtered metadata (e.g. TXP017, BIO003) are dropped by MaAsLin2
+> because their metadata rows come back as `NA` - so they affect the filter but not the models.
+
+# 1. Libraries
+```{r}
+library(here)
+library(tidyverse)
+```
+
+# 2. Shared lookups
+```{r}
+sra <- read.csv(here("Data", "MetaData", "SraRunTable.csv"))
+run_to_sample <- setNames(sra$biospecimen_repository_sample_id, sra$Run)
+
+# read a pair of HUMAnN tables (features x samples), transpose to samples x features,
+# keep features present in both batches, stack B2 then B1 (original order)
+read_humann_pair <- function(file_b1, file_b2) {
+  prep <- function(f) {
+    t_df <- as.data.frame(t(read_tsv(f, show_col_types = FALSE)))
+    colnames(t_df) <- as.character(t_df[1, ])
+    t_df[-1, , drop = FALSE]
+  }
+  b1 <- prep(file_b1); b2 <- prep(file_b2)
+  common <- intersect(colnames(b1), colnames(b2))
+  rbind(b2[, common], b1[, common])
+}
+
+metadata_raw <- read.csv(here("Output", "Metadata", "phyloseq_metadata3.csv")) %>%
+  column_to_rownames("X")
+metadata_raw$sample_id <- rownames(metadata_raw)
+
+metadata_paired <- metadata_raw %>%
+  filter(visit != "2") %>%
+  group_by(SUBJECT_ID) %>%
+  filter(all(c("1", "3") %in% as.character(visit))) %>%
+  ungroup() %>%
+  column_to_rownames("sample_id")
+```
+
+# 3. Sample set from the ec_named enzyme tables
+Only the *sample IDs* are used here (this reproduces the `metadata` object the pathway step aligned to).
+```{r}
+enzymes_merged <- read_humann_pair(here("Output", "Functional_Tables", "ec_named_B1.tsv"),
+                                   here("Output", "Functional_Tables", "ec_named_B2.tsv"))
+rownames(enzymes_merged) <- run_to_sample[rownames(enzymes_merged)]
+enzymes_merged[] <- lapply(enzymes_merged, as.numeric)
+
+enzymes_table <- enzymes_merged[, !colnames(enzymes_merged) %in% "UNGROUPED"]
+enzymes_table <- enzymes_table[rowSums(enzymes_table) > 0, ]
+enzymes_table <- enzymes_table[rownames(enzymes_table) != "TXP009F.1", ]   # unpaired after TXP009F.3 dropped
+
+common_samples <- intersect(rownames(enzymes_table), rownames(metadata_paired))
+metadata <- metadata_raw[common_samples, , drop = FALSE]
+length(common_samples)
+```
+
+# 4. Pathway table
+```{r}
+pathways_merged <- read_humann_pair(here("Output", "Functional_Tables", "pathabundance_cpm_B1.tsv"),
+                                    here("Output", "Functional_Tables", "pathabundance_cpm_B2.tsv"))
+rownames(pathways_merged) <- gsub("_Abundance$", "", rownames(pathways_merged))
+
+pathways_mapped <- pathways_merged[, !colnames(pathways_merged) %in% c("UNMAPPED", "UNINTEGRATED")]
+rownames(pathways_mapped) <- run_to_sample[rownames(pathways_mapped)]
+pathways_mapped[] <- lapply(pathways_mapped, as.numeric)
+
+# drop empty samples (TXP009F.2, TXP009F.3, BIO019F.3), then keep subjects with both V1 and V3
+pathways_positive <- pathways_mapped[rowSums(pathways_mapped) > 0, ]
+
+pathways_paired <- pathways_positive %>%
+  rownames_to_column("sample_id") %>%
+  mutate(subject = sub("\\..*", "", sample_id), visit = sub(".*\\.", "", sample_id)) %>%
+  group_by(subject) %>%
+  filter(all(c("1", "3") %in% visit)) %>%
+  ungroup() %>%
+  dplyr::select(-subject, -visit) %>%
+  column_to_rownames("sample_id")
+
+common_samples2 <- intersect(rownames(pathways_paired), rownames(metadata))
+pathways_table  <- pathways_paired[common_samples2, , drop = FALSE]
+length(common_samples2)
+```
+
+Filter: mean >= 100 CPM (0.01%) and present in >= 2 samples
+```{r}
+keep_filt <- colMeans(pathways_table) >= 100 & colSums(pathways_table > 0) >= 2
+pathways_table_filt <- pathways_table[, keep_filt]
+dim(pathways_table_filt)
+
+write.csv(pathways_table_filt, here("Output", "Functional_Tables", "pathways_table_filt.csv"))
+```
+
+# 5. ARCHIVED - MMUPHin batch correction of enzymes (not used)
+
+Kept for the record only. MMUPHin was **not** applied to the functional tables: the enzyme abundance
+distribution was parabolic/non-normal, so batch was handled as a fixed effect (`Batch`) inside each
+MaAsLin2 model instead (see 05). Uncomment to re-run the check.
+
+```{r}
+# library(MMUPHin); library(vegan)
+#
+# # enzymes_table from section 3, minus low-depth samples
+# low_depth <- c("TXP017F.1", "TXP017F.3", "BIO003F.1", "BIO003F.3", "BIO019F.1", "BIO019F.3")
+# enz <- enzymes_table[!rownames(enzymes_table) %in% low_depth, ]
+# meta <- metadata_paired[intersect(rownames(enz), rownames(metadata_paired)), , drop = FALSE]
+# enz  <- enz[rownames(meta), ]
+#
+# # >= 10 CPM mean, >= 2 samples; CPM -> relative abundance
+# enz <- enz[, colMeans(enz) >= 10 & colSums(enz > 0) >= 2] / 1e6
+# enzymes <- as.data.frame(t(enz))
+# meta$Batch <- factor(meta$Batch); meta$visit <- factor(meta$visit, levels = c(1, 3))
+#
+# fit_enz <- adjust_batch(feature_abd = enzymes, batch = "Batch", covariates = "visit",
+#                         data = meta, control = list(verbose = TRUE))
+# enz_ra_adj <- fit_enz$feature_abd_adj
+#
+# # batch R^2 before vs after
+# adonis2(vegdist(t(enzymes),    method = "bray") ~ Batch, data = meta, permutations = 999)
+# adonis2(vegdist(t(enz_ra_adj), method = "bray") ~ Batch, data = meta, permutations = 999)
+#
+# # detected-feature count by batch (diagnostic)
+# boxplot(rowSums(enz > 0) ~ meta$Batch)
+```

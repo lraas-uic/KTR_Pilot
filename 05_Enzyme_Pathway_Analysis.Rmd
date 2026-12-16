@@ -1,0 +1,259 @@
+---
+title: "05 - Enzyme and Pathway Analysis (Fig 3)"
+output: html_notebook
+---
+
+Requires:
+
+* HUMAnN unstratified CPM enzyme tables `named_ec_cpm_unstratified_b1/b2.tsv` (renormed after regrouping)
+* `Output/Functional_Tables/pathways_table_filt.csv` (from 04)
+* `Output/Metadata/phyloseq_metadata3.csv` (from 02)
+
+Figure 3 (`enz_path_paper` -> `Output/Figures/Paper_MaAsLin_enz_path.png`):
+
+| Panel | Model | Results object |
+|---|---|---|
+| 3A | Enz ~ Pain + visit + age + BMI + sex + Batch + (1 \| SUBJECT_ID) | `Maaslin_E1_sig` (`e1_fig`) |
+| 3B | Path ~ Pain + visit + age + BMI + sex + Batch + (1 \| SUBJECT_ID) | `Maaslin_results_P1_sig` (`p1_fig`) |
+| 3C | Enz ~ PainGroup + visit + age + BMI + sex + Batch + (1 \| SUBJECT_ID) | `Maaslin_E2_sig` (`e2_fig`) |
+| 3D | Path ~ PainGroup + visit + age + BMI + sex + Batch + (1 \| SUBJECT_ID) | `Maaslin_results_P2_sig` |
+
+Batch is modelled as a fixed effect (no MMUPHin on functional data - see 04, section 5).
+
+# 1. Libraries
+```{r}
+library(here)
+library(tidyverse)
+library(Maaslin2)
+library(patchwork)
+library(tidytext)
+library(vegan)
+library(ape)
+```
+
+# 2. Enzyme table
+```{r}
+sra <- read.csv(here("Data", "MetaData", "SraRunTable.csv"))
+run_to_sample <- setNames(sra$biospecimen_repository_sample_id, sra$Run)
+
+read_humann_t <- function(f) {
+  t_df <- as.data.frame(t(read_tsv(f, show_col_types = FALSE)))
+  colnames(t_df) <- as.character(t_df[1, ])
+  t_df[-1, , drop = FALSE]
+}
+
+enzymes_merged <- bind_rows(
+  read_humann_t(here("Output", "Functional_Tables", "named_ec_cpm_unstratified_b1.tsv")),
+  read_humann_t(here("Output", "Functional_Tables", "named_ec_cpm_unstratified_b2.tsv")))
+enzymes_merged[is.na(enzymes_merged)] <- 0
+
+rownames(enzymes_merged) <- run_to_sample[rownames(enzymes_merged)]
+enzymes_merged[] <- lapply(enzymes_merged, as.numeric)
+
+enzymes_table <- enzymes_merged[, !colnames(enzymes_merged) %in% "UNGROUPED"]
+enzymes_table <- enzymes_table[rowSums(enzymes_table) > 0, ]
+
+samples_to_drop <- c("TXP009F.1",                              # unpaired after TXP009F.3 dropped
+                     "TXP001F.3", "TXP005F.3", "BIO013F.3",    # no V1 fecal sample
+                     "TXP017F.1", "TXP017F.3", "BIO003F.1", "BIO003F.3",
+                     "BIO019F.1", "BIO019F.3")                 # read depth <1M
+enzymes_table <- enzymes_table[!rownames(enzymes_table) %in% samples_to_drop, ]
+```
+
+Align to metadata (subjects with V1 and V3)
+```{r}
+metadata_raw <- read.csv(here("Output", "Metadata", "phyloseq_metadata3.csv")) %>% column_to_rownames("X")
+metadata_raw$sample_id <- rownames(metadata_raw)
+
+metadata_paired <- metadata_raw %>%
+  filter(visit != "2") %>%
+  group_by(SUBJECT_ID) %>%
+  filter(all(c("1", "3") %in% as.character(visit))) %>%
+  ungroup() %>%
+  column_to_rownames("sample_id")
+
+common_samples <- intersect(rownames(enzymes_table), rownames(metadata_paired))
+length(common_samples)
+
+enzymes_table <- enzymes_table[common_samples, , drop = FALSE]
+metadata      <- metadata_raw[common_samples, , drop = FALSE]
+stopifnot(all(rownames(enzymes_table) == rownames(metadata)))
+```
+
+Filter: mean >= 10 CPM (0.001%) and present in >= 2 samples
+```{r}
+keep_enz <- colMeans(enzymes_table) >= 10 & colSums(enzymes_table > 0) >= 2
+enzymes_table_filt <- enzymes_table[, keep_enz, drop = FALSE]
+sum(keep_enz); ncol(enzymes_table)
+
+ec_matrix <- as.matrix(enzymes_table_filt)
+```
+
+QC - enzyme PCoA coloured by batch (motivates Batch as a fixed effect)
+```{r}
+pc_enz  <- pcoa(vegdist(ec_matrix, method = "bray"))
+pcoa_df <- data.frame(PCo1 = pc_enz$vectors[, 1], PCo2 = pc_enz$vectors[, 2],
+                      Batch = metadata$Batch, subject = metadata$SUBJECT_ID)
+
+ggplot(pcoa_df, aes(PCo1, PCo2, color = as.factor(Batch))) +
+  geom_point(size = 3) +
+  geom_text(aes(label = subject), size = 3, vjust = -0.5) +
+  theme_classic() +
+  labs(title = "PCoA (Bray-Curtis)", color = "Batch")
+```
+
+# 3. Pathway table
+```{r}
+pathways_table_filt <- read.csv(here("Output", "Functional_Tables", "pathways_table_filt.csv"),
+                                row.names = 1, check.names = FALSE)
+colnames(pathways_table_filt) <- sub("^([^:]+):\\s*(.*)$", "\\2 (\\1)", colnames(pathways_table_filt))
+```
+
+# 4. MaAsLin2 helpers
+
+All four models: LOG transform, no normalization (CPM input), random intercept per subject,
+min abundance/prevalence 0, NPI = reference group.
+```{r}
+# metadata for a feature table (features x samples); predictor = "P57_Pain" or "P57_Pain_group".
+# NOTE: samples absent from `metadata` give NA rows; MaAsLin2 drops them (expected for pathways - see 04).
+build_maaslin_meta <- function(sample_ids, predictor) {
+  df <- as.data.frame(metadata)[sample_ids, , drop = FALSE]
+  df$SUBJECT_ID   <- as.factor(df$SUBJECT_ID)
+  df$visit        <- as.factor(df$visit)
+  df$age_base     <- as.numeric(df$age_base)
+  df$BMI_base     <- as.numeric(df$BMI_base)
+  df$sex_at_birth <- as.factor(df$sex_at_birth)
+  df$Batch        <- as.factor(df$Batch)
+  if (predictor == "P57_Pain") {
+    df$P57_Pain <- as.numeric(df$PROMIS.57...Pain.Interference_TScore)
+  } else {
+    df$P57_Pain_group <- relevel(as.factor(df$group_PROMIS.57...Pain.Interference_TScore), ref = "NPI")
+  }
+  dplyr::select(df, SUBJECT_ID, visit, all_of(predictor), Batch, BMI_base, age_base, sex_at_birth)
+}
+
+run_maaslin <- function(input_data, predictor, out_name) {
+  set.seed(12345)
+  Maaslin2(input_data     = input_data,
+           input_metadata = build_maaslin_meta(colnames(input_data), predictor),
+           output         = here("Output", out_name),
+           fixed_effects  = c("visit", predictor, "Batch", "BMI_base", "age_base", "sex_at_birth"),
+           random_effects = "SUBJECT_ID",
+           min_abundance = 0, min_prevalence = 0, max_significance = 1,
+           normalization = "NONE", transform = "LOG",
+           plot_heatmap = FALSE, plot_scatter = FALSE)
+  read_tsv(here("Output", out_name, "all_results.tsv"), show_col_types = FALSE)
+}
+
+# single-model lollipop (individual panels; the paper figure uses the faceted version below)
+make_lollipop <- function(sig_df, x_lab, y_lab = "Estimate") {
+  sig_df %>%
+    mutate(Feature = rownames(sig_df)) %>%
+    arrange(coef) %>%
+    mutate(Feature = factor(Feature, levels = Feature)) %>%
+    ggplot(aes(x = Feature, y = coef)) +
+    geom_segment(aes(xend = Feature, y = 0, yend = coef), color = "gray") +
+    geom_point(aes(color = qval), size = 7) +
+    coord_flip() +
+    theme_bw() +
+    xlab(x_lab) + ylab(y_lab) +
+    scale_color_gradient(low = "#D64045", high = "#9ED8DB", limits = c(0, 0.25)) +
+    theme(axis.text.x = element_text(color = "black", size = 11),
+          axis.text.y = element_text(color = "black", size = 11))
+}
+```
+
+Feature tables (features x samples)
+```{r}
+enz_data <- as.data.frame(t(ec_matrix))
+rownames(enz_data) <- str_replace(rownames(enz_data), "^([^:]+):\\s*(.+)$", "\\2 (\\1)")   # "name (EC)"
+
+path_data <- as.data.frame(t(pathways_table_filt))
+```
+
+# 5. Models
+
+## 3A. Enz ~ Pain
+```{r}
+Maaslin_E1 <- run_maaslin(enz_data, "P57_Pain", "MaAsLin2_E1")
+Maaslin_E1_sig <- Maaslin_E1 %>%
+  filter(metadata == "P57_Pain", qval < 0.25) %>%
+  column_to_rownames("feature") %>%
+  arrange(qval)
+e1_fig <- make_lollipop(Maaslin_E1_sig, "Enzyme")
+```
+
+## 3C. Enz ~ PainGroup
+```{r}
+Maaslin_E2 <- run_maaslin(enz_data, "P57_Pain_group", "MaAsLin2_E2")
+Maaslin_E2_sig <- Maaslin_E2 %>%
+  filter(metadata == "P57_Pain_group", qval < 0.25) %>%
+  column_to_rownames("feature") %>%
+  arrange(qval)
+e2_fig <- make_lollipop(Maaslin_E2_sig, "Enzyme", "Effect Size (PI vs NPI)")
+```
+
+## 3B. Path ~ Pain
+```{r}
+Maaslin_results_P1 <- run_maaslin(path_data, "P57_Pain", "MaAsLin2_pathways_P1")
+Maaslin_results_P1_sig <- Maaslin_results_P1 %>%
+  filter(metadata == "P57_Pain", qval < 0.25) %>%
+  column_to_rownames("feature")
+p1_fig <- make_lollipop(Maaslin_results_P1_sig, "Pathways")
+```
+
+## 3D. Path ~ PainGroup
+```{r}
+Maaslin_results_P2 <- run_maaslin(path_data, "P57_Pain_group", "MaAsLin2_Pathways_PainGroup")
+Maaslin_results_P2_sig <- Maaslin_results_P2 %>%
+  filter(metadata == "P57_Pain_group", value == "PI", qval < 0.25) %>%
+  column_to_rownames("feature") %>%
+  arrange(qval)
+```
+
+# 6. Figure 3
+```{r}
+make_faceted_maaslin_plot <- function(df1, df2, x_lab, wrap_width = 40, step = 1, y_limits = NULL) {
+  df_plot <- bind_rows(
+    df1 %>% rownames_to_column("Feature") %>% mutate(Model = "Pain Severity"),
+    df2 %>% rownames_to_column("Feature") %>% mutate(Model = "Pain Group")) %>%
+    mutate(Model = factor(Model, levels = c("Pain Severity", "Pain Group")),
+           Feature_clean = Feature %>% str_replace_all("\\.+", " ") %>% str_replace_all("_", " ") %>%
+             str_wrap(width = wrap_width),
+           Feature_ordered = tidytext::reorder_within(Feature_clean, coef, Model))
+
+  # round the data range outward to the nearest `step` (always including 0)
+  if (is.null(y_limits)) {
+    rng <- range(c(df_plot$coef, 0), na.rm = TRUE)
+    y_limits <- c(floor(rng[1] / step) * step, ceiling(rng[2] / step) * step)
+  }
+
+  ggplot(df_plot, aes(x = Feature_ordered, y = coef)) +
+    geom_segment(aes(xend = Feature_ordered, y = 0, yend = coef), color = "gray") +
+    geom_point(aes(color = qval), size = 4) +
+    coord_flip() +
+    facet_grid(Model ~ ., scales = "free_y", space = "free_y") +
+    tidytext::scale_x_reordered() +
+    scale_y_continuous(limits = y_limits, breaks = seq(y_limits[1], y_limits[2], by = step)) +
+    scale_color_gradient(low = "#D64045", high = "#9ED8DB", limits = c(0, 0.25), name = "q-value") +
+    theme_bw() +
+    labs(x = x_lab, y = "Estimate") +
+    theme(axis.text.x = element_text(color = "black", size = 12),
+          axis.text.y = element_text(color = "black", size = 10, lineheight = 0.9),
+          strip.text  = element_text(size = 10, face = "bold"),
+          legend.position = "right",
+          panel.grid.minor = element_blank())
+}
+
+final_plot_e <- make_faceted_maaslin_plot(Maaslin_E1_sig, Maaslin_E2_sig, x_lab = "Enzymes")
+final_plot_p <- make_faceted_maaslin_plot(Maaslin_results_P1_sig, Maaslin_results_P2_sig, x_lab = "Pathways")
+
+enz_path_paper <- (final_plot_e | final_plot_p) +
+  plot_layout(guides = "collect", axes = "collect_x", widths = c(1, 1)) &
+  theme(legend.position = "right", axis.title.y = element_blank())
+
+enz_path_paper
+
+ggsave(here("Output", "Figures", "Paper_MaAsLin_enz_path.png"),
+       plot = enz_path_paper, width = 11, height = 6.5, units = "in")
+```

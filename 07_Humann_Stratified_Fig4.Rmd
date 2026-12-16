@@ -1,0 +1,160 @@
+---
+title: "07 - Stratified Pathways: Genus Contributors to P2 Hits (Fig 4)"
+output: html_notebook
+---
+
+Replaces the "P2 proportions: NPI vs PI" section of `Humann4_analysis_strat.Rmd`.
+
+Fig 4 itself is drawn outside R with `humann_barplot`, using:
+
+* `Output/Functional_Tables/StratifiedTables/pathway_hits_P2_subset_merged.tsv` (written here)
+* `Output/Metadata/humann_barplot_metadata_header.tsv` (written by 06)
+
+This script also runs the statistics: for each P2 pathway x genus x visit, is the genus a contributor
+(stratified abundance > 0) in a different share of PI vs NPI samples? (Fisher's exact test, BH across all tests.)
+
+Requires: `pathway_hits_P2_subset_b1/b2.tsv` (stratified HUMAnN tables subset to the Fig 3D hits),
+`phyloseq_metadata3.csv`.
+
+Removed from the old script: Clostridioides / Faecalibacterium dot plots, E2 heatmap (poster only), and the
+Wilcoxon "share" test - it referenced `p2_share`, which was never created, so it could not have run.
+
+# 1. Libraries and metadata
+```{r}
+library(here)
+library(tidyverse)
+
+samples_to_remove <- c("TXP009F.1", "TXP009F.3",
+                       "TXP001F.3", "TXP005F.3", "BIO013F.3",
+                       "TXP017F.1", "TXP017F.3", "BIO003F.1", "BIO003F.3",
+                       "BIO019F.1", "BIO019F.3")
+
+sra <- read.csv(here("Data", "MetaData", "SraRunTable.csv"))
+run_to_sample <- setNames(sra$biospecimen_repository_sample_id, sra$Run)
+
+metadata_strat <- read.csv(here("Output", "Metadata", "phyloseq_metadata3.csv")) %>% column_to_rownames("X")
+metadata_strat$sample_id <- rownames(metadata_strat)
+
+meta_strat <- metadata_strat %>%
+  filter(visit != "2") %>%
+  group_by(SUBJECT_ID) %>%
+  filter(all(c("1", "3") %in% as.character(visit))) %>%
+  ungroup() %>%
+  column_to_rownames("sample_id")
+```
+
+# 2. Helpers
+```{r}
+# merge B1/B2 stratified tables -> samples x features, IDs mapped, excluded samples removed
+prep_strat_table <- function(file_b1, file_b2, strip_abundance = FALSE) {
+  prep <- function(f) {
+    t_df <- as.data.frame(t(read_tsv(f, show_col_types = FALSE)))
+    colnames(t_df) <- as.character(t_df[1, ])
+    t_df[-1, , drop = FALSE]
+  }
+  merged <- bind_rows(prep(file_b1), prep(file_b2))
+  merged[is.na(merged)] <- 0
+
+  rn <- rownames(merged)
+  if (strip_abundance) rn <- sub("_Abundance$", "", rn)
+  rownames(merged) <- run_to_sample[rn]
+
+  merged[] <- lapply(merged, as.numeric)
+  merged <- merged[, colnames(merged) != "UNGROUPED", drop = FALSE]
+  merged[!rownames(merged) %in% samples_to_remove, , drop = FALSE]
+}
+
+align_with_metadata <- function(feature_table, meta_strat) {
+  common_samples <- intersect(rownames(feature_table), rownames(meta_strat))
+  list(table = feature_table[common_samples, , drop = FALSE],
+       meta  = meta_strat[common_samples, , drop = FALSE])
+}
+
+# long format; splits "PWY-ID: name|g__Genus.s__Species" into feature + taxon, drops
+# unstratified / unclassified / UNINTEGRATED rows
+make_long_pathways <- function(feature_table, meta_table) {
+  feature_table %>%
+    as.data.frame() %>%
+    rownames_to_column("sample_id") %>%
+    pivot_longer(-sample_id, names_to = "Feature", values_to = "Abundance") %>%
+    left_join(meta_table %>% rownames_to_column("sample_id"), by = "sample_id") %>%
+    separate(Feature, into = c("Feature_raw", "Taxon"), sep = "\\|", fill = "right", extra = "merge") %>%
+    mutate(Taxon = if_else(is.na(Taxon), "unstratified", Taxon),
+           Taxon = str_trim(str_remove(Taxon, "\\.t__SGB.*$")),
+           Feature_ID    = str_extract(Feature_raw, "^[^:]+"),
+           Feature_Name  = str_trim(str_replace(Feature_raw, "^[^:]+:\\s*", "")),
+           Feature_Label = paste0(Feature_Name, " (", Feature_ID, ")")) %>%
+    filter(!is.na(Taxon),
+           !tolower(Taxon) %in% c("", "unclassified", "unstratified"),
+           !tolower(Feature_ID) %in% "unintegrated") %>%
+    mutate(Species = str_remove(Taxon, "^s__"),
+           Genus   = sub("_.*$", "", Species),
+           group_PROMIS.57...Pain.Interference_TScore =
+             factor(group_PROMIS.57...Pain.Interference_TScore, levels = c("NPI", "PI")))
+}
+```
+
+# 3. P2 stratified table
+```{r}
+p2_path_table <- prep_strat_table(
+  here("Output", "Functional_Tables", "StratifiedTables", "pathway_hits_P2_subset_b1.tsv"),
+  here("Output", "Functional_Tables", "StratifiedTables", "pathway_hits_P2_subset_b2.tsv"),
+  strip_abundance = TRUE)
+
+# merged table in HUMAnN orientation (features x samples) -> input for humann_barplot (Fig 4)
+p2_path_table %>%
+  t() %>%
+  as.data.frame() %>%
+  rownames_to_column("# Pathway") %>%
+  write_tsv(here("Output", "Functional_Tables", "StratifiedTables", "pathway_hits_P2_subset_merged.tsv"))
+
+p2_path_aligned <- align_with_metadata(p2_path_table, meta_strat)
+
+p2_path_long <- make_long_pathways(p2_path_aligned$table, p2_path_aligned$meta) %>%
+  mutate(visit = factor(visit, levels = c("1", "3"), labels = c("Pre-Transplant", "Post-Transplant")))
+```
+
+# 4. Genus contributor presence: PI vs NPI (Fisher's exact)
+```{r}
+# collapse species -> genus per sample, score presence
+p2_genus <- p2_path_long %>%
+  group_by(sample_id, SUBJECT_ID, visit,
+           PainGroup = group_PROMIS.57...Pain.Interference_TScore,
+           Feature_ID, Feature_Label, Genus) %>%
+  summarise(Abundance = sum(Abundance, na.rm = TRUE), .groups = "drop") %>%
+  mutate(present = Abundance > 0)
+
+min_prev <- 3   # genus must contribute in >= 3 samples (within visit) to be tested
+
+genus_counts <- p2_genus %>%
+  group_by(visit, Feature_ID, Feature_Label, Genus) %>%
+  summarise(n_NPI   = sum(PainGroup == "NPI"),
+            n_PI    = sum(PainGroup == "PI"),
+            pos_NPI = sum(present & PainGroup == "NPI"),
+            pos_PI  = sum(present & PainGroup == "PI"),
+            .groups = "drop") %>%
+  filter(pos_NPI + pos_PI >= min_prev,          # enough detections
+         pos_NPI + pos_PI <  n_NPI + n_PI)      # not present in everyone
+
+run_fisher <- function(pos_NPI, n_NPI, pos_PI, n_PI) {
+  # rows: PI, NPI; cols: present, absent  -> OR > 1 = more often present in PI
+  ft <- fisher.test(matrix(c(pos_PI,  n_PI  - pos_PI,
+                             pos_NPI, n_NPI - pos_NPI), nrow = 2, byrow = TRUE))
+  tibble(odds_ratio = unname(ft$estimate), conf_low = ft$conf.int[1],
+         conf_high = ft$conf.int[2], p_value = ft$p.value)
+}
+
+p2_genus_results <- genus_counts %>%
+  mutate(prop_NPI = pos_NPI / n_NPI,
+         prop_PI  = pos_PI  / n_PI,
+         test = pmap(list(pos_NPI, n_NPI, pos_PI, n_PI), run_fisher)) %>%
+  unnest(test) %>%
+  mutate(q_value = p.adjust(p_value, method = "BH")) %>%
+  arrange(q_value) %>%
+  dplyr::select(visit, Feature_Label, Genus, pos_PI, n_PI, pos_NPI, n_NPI,
+                prop_PI, prop_NPI, odds_ratio, conf_low, conf_high, p_value, q_value)
+
+p2_genus_results
+write.csv(p2_genus_results, here("Output", "Functional_Tables", "StratifiedTables",
+                                 "P2_genus_contributor_fisher.csv"), row.names = FALSE)
+```

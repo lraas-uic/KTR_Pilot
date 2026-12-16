@@ -1,0 +1,724 @@
+---
+title: "01 - Metadata, PROMIS Pain Groups, Demographics"
+output: html_notebook
+---
+
+Run order: **01** -> 02 -> 03 ... (see README)
+
+Produces:
+
+* `Output/Metadata/phyloseq_metadata.csv`  (input to 02)
+* `Output/Metadata/metadata_grouped.rds`   (PROMIS groups; input to 02)
+* `Output/Metadata/delta_pain_df.rds`      (V3 - V1 pain; input to 02)
+* **Fig 1B** `pain_group_plot` -> `Output/Figures/pain_group_plot.pdf`
+* Univariate logistic regression -> `Output/Metadata/pain_group_logistic_univariate.csv`
+* KDQOL-36 scale scores (`kdqol_scores`, attached in `metadata_kdqol`)
+* Table 1 (demographics) -> `Output/table1_demographics_pval.csv`
+* Table 2 (kidney function, KDQOL, PROMIS pre/post) -> `Output/table2_clinical_pre_post.csv`
+
+# 1. Libraries
+```{r}
+library(here)
+library(tidyverse)
+library(readxl)
+library(broom)
+```
+
+# 2. Load and merge metadata
+```{r}
+clean_ids <- function(df) { df$SUBJECT_ID <- gsub(" ", "", df$SUBJECT_ID); df }
+
+# EMR (35 patients)
+EMR_data <- read_excel(here("Data", "Patient_Data", "Demographics_Clinical_raw data.xlsx")) %>% clean_ids()
+
+# KDQOL (35 patients)
+QOL_data <- read_excel(here("Data", "Patient_Data",
+                            "QOL PRO data (KDQOL) scored data (scored via Rand website).xlsx")) %>% clean_ids()
+
+# PROMIS-57 (35 patients), long -> wide (one column per domain x statistic)
+PROMIS_data <- read_excel(here("Data", "Patient_Data",
+                               "Symptoms PRO (PROMIS_57) scored_data (scored using HeathMeasures website).xlsx")) %>% clean_ids()
+
+PROMIS_data_wide <- PROMIS_data %>%
+  pivot_wider(names_from  = Inst,
+              values_from = c(RawScore, Theta, TScore, SE, ScrdCnt, ItmCnt),
+              names_glue  = "{Inst}_{.value}")
+
+metadata_sub       <- merge(QOL_data, EMR_data, by = "SUBJECT_ID", all = TRUE)
+metadata_full_wide <- merge(metadata_sub, PROMIS_data_wide, by = c("SUBJECT_ID", "visit"))
+
+write.csv(metadata_full_wide, here("Output", "Metadata", "phyloseq_metadata.csv"))
+```
+
+# 3. PROMIS pain groups
+
+Group definitions as implemented (applied per PROMIS domain, V1 vs V3):
+
+* **PI**: T-score >= 55 at V3 (either >= 55 at both visits, or < 55 -> >= 55)
+* **NPI**: everyone else with V3 < 55, or a >= 3-point decrease
+
+> NOTE (not changed): the methods text describes PI as an *increase of >= 3 points* ending >= 55.
+> The code does not check the +3 change; anyone >= 55 at V3 is PI. Make sure the methods match the code.
+
+```{r}
+promis_domains <- c(
+  "PROMIS 57 - Pain Interference_TScore",
+  "PROMIS 57 - Ability to Participate in Social Roles/Activities_TScore",
+  "PROMIS 57 - Physical Function_TScore",
+  "PROMIS 57 - Fatigue_TScore",
+  "PROMIS 57 - Anxiety/Fear_TScore",
+  "PROMIS 57 - Sleep Disturbance_TScore",
+  "PROMIS 57 - Depression/Sadness_TScore"
+)
+
+domain_grouped_list <- map(set_names(promis_domains), function(domain) {
+  PROMIS_data_wide |>
+    filter(visit %in% c(1, 3)) |>
+    dplyr::select(SUBJECT_ID, visit, score = all_of(domain)) |>
+    mutate(score = as.numeric(na_if(trimws(score), "."))) |>
+    pivot_wider(names_from = visit, values_from = score, names_prefix = "visit_") |>
+    mutate(
+      group = case_when(
+        (visit_1 >= 55 & visit_3 >= 55) | (visit_1 < 55 & visit_3 >= 55) ~ "PI",
+        (visit_3 < 55) | ((visit_1 - visit_3) >= 3)                       ~ "NPI",
+        TRUE ~ NA_character_),
+      domain = domain) |>
+    filter(!is.na(group))
+})
+```
+
+Attach groups to the metadata (excluded subjects removed)
+```{r}
+subjects_to_remove <- c("TXP001", "TXP005",                                         # no V3 sample
+                        "TXP009", "TXP017", "BIO003", "BIO019", "BIO013", "BIO020")  # low read depth <1M
+
+metadata_grouped <- metadata_full_wide %>% filter(!SUBJECT_ID %in% subjects_to_remove)
+
+for (domain_name in names(domain_grouped_list)) {
+  domain_df <- domain_grouped_list[[domain_name]] %>%
+    dplyr::select(SUBJECT_ID, group) %>%
+    dplyr::rename(!!paste0("group_", domain_name) := group)
+  metadata_grouped <- left_join(metadata_grouped, domain_df, by = "SUBJECT_ID")
+}
+```
+
+# 4. Figure 1B - Pain Interference trajectories by group
+```{r}
+pain_plot_df <- metadata_grouped %>%
+  mutate(
+    visit = factor(visit, levels = c(1, 3)),
+    `PROMIS 57 - Pain Interference_TScore` = as.numeric(`PROMIS 57 - Pain Interference_TScore`),
+    `group_PROMIS 57 - Pain Interference_TScore` = factor(`group_PROMIS 57 - Pain Interference_TScore`)) %>%
+  filter(visit %in% c(1, 3),
+         !is.na(`PROMIS 57 - Pain Interference_TScore`),
+         !is.na(`group_PROMIS 57 - Pain Interference_TScore`))
+
+group_counts <- pain_plot_df %>%
+  distinct(SUBJECT_ID, `group_PROMIS 57 - Pain Interference_TScore`) %>%
+  count(`group_PROMIS 57 - Pain Interference_TScore`)
+
+legend_labels <- setNames(
+  paste0(group_counts$`group_PROMIS 57 - Pain Interference_TScore`, " (n = ", group_counts$n, ")"),
+  group_counts$`group_PROMIS 57 - Pain Interference_TScore`)
+
+pain_group_plot <- ggplot(
+  pain_plot_df,
+  aes(x = visit, y = `PROMIS 57 - Pain Interference_TScore`,
+      group = SUBJECT_ID, color = `group_PROMIS 57 - Pain Interference_TScore`)) +
+  geom_line(alpha = 0.3) +
+  stat_summary(aes(group = `group_PROMIS 57 - Pain Interference_TScore`),
+               fun = mean, geom = "line", linewidth = 1.8) +
+  geom_hline(yintercept = 55, linetype = "dotted", color = "black", linewidth = 0.8) +
+  scale_y_continuous(breaks = seq(35, 75, by = 5), limits = c(35, 75)) +
+  scale_x_discrete(labels = c("1" = "Pre-Transplant", "3" = "Post-Transplant"),
+                   expand = expansion(add = 0.2)) +
+  scale_color_manual(values = c("PI" = "#B80F0A", "NPI" = "#9ED8DB"), labels = legend_labels) +
+  labs(x = NULL, y = "Pain Interference T-score", color = "Pain Group") +
+  theme_minimal(base_size = 16) +
+  theme(axis.title = element_text(size = 18, margin = margin(r = 10)),
+        axis.text = element_text(size = 15),
+        legend.title = element_text(size = 14),
+        legend.text = element_text(size = 14),
+        legend.position = "bottom",
+        panel.grid.minor = element_blank())
+
+pain_group_plot
+
+ggsave(here("Output", "Figures", "pain_group_plot.pdf"),
+       plot = pain_group_plot, width = 8, height = 5, units = "in")
+```
+
+# 5. Syntactic names, delta pain, save for downstream scripts
+
+Column names are converted with `make.names()` here (e.g. `group_PROMIS.57...Pain.Interference_TScore`),
+which is the form every downstream script uses.
+```{r}
+metadata_grouped <- metadata_grouped %>% mutate(across(starts_with("group_"), ~ factor(.)))
+names(metadata_grouped) <- make.names(names(metadata_grouped), unique = TRUE)
+
+delta_pain_df <- metadata_grouped %>%
+  dplyr::select(SUBJECT_ID, visit, PROMIS.57...Pain.Interference_TScore) %>%
+  filter(visit %in% c(1, 3)) %>%
+  mutate(PROMIS.57...Pain.Interference_TScore = as.numeric(PROMIS.57...Pain.Interference_TScore)) %>%
+  pivot_wider(names_from = visit, values_from = PROMIS.57...Pain.Interference_TScore, names_prefix = "V") %>%
+  mutate(delta_pain = V3 - V1) %>%
+  dplyr::select(SUBJECT_ID, delta_pain)
+
+saveRDS(metadata_grouped, here("Output", "Metadata", "metadata_grouped.rds"))
+saveRDS(delta_pain_df,    here("Output", "Metadata", "delta_pain_df.rds"))
+```
+
+# 6. Univariate binomial logistic regression (Pain Interference group)
+
+Which baseline demographic / clinical variables are associated with pain group membership?
+
+> CHANGED: the model now uses **one row per subject (visit 1)**. The old version used every visit row,
+> so each subject was counted 2-3 times and the SEs/p-values were too small. Expect the ORs and
+> p-values to differ from the old output.
+
+```{r}
+categorical_vars <- c("sex_at_birth", "race_eth", "edu_base", "hrprot",
+                      "hx_DM", "hx_Obes", "hx_Anx", "hx_Dep", "hx_smoke", "hx_ETOH", "hx_HTN",
+                      "hx_Slp_ap", "CKD_cause", "marital_status_base", "dial_type")
+
+pain_group_var <- "group_PROMIS.57...Pain.Interference_TScore"
+stopifnot(pain_group_var %in% names(metadata_grouped))
+
+logit_data <- metadata_grouped %>%
+  filter(visit == 1) %>%                                   # one row per subject
+  mutate(across(all_of(categorical_vars), factor))
+stopifnot(!any(duplicated(logit_data$SUBJECT_ID)))
+
+vars <- c("age_base", "BMI_base", "sex_at_birth", "race_eth", "edu_base", "hrprot",
+          "hx_DM", "hx_Obes", "hx_Anx", "hx_Dep", "hx_smoke", "hx_ETOH", "hx_HTN", "hx_Slp_ap",
+          "CKD_cause", "marital_status_base", "dial_type", "s_cr_v1", "s_cr_v3",
+          "CKD_epi_eGFR1", "CKD_epi_eGFR2", "s_bun_v1")
+
+pain.regression_results <- map_df(vars, function(pvar) {
+  model <- try(glm(as.formula(paste(pain_group_var, "~", pvar)),
+                   data = logit_data, family = binomial), silent = TRUE)
+  if (inherits(model, "try-error")) {
+    return(tibble(group_var = pain_group_var, predictor = pvar, term = NA_character_))
+  }
+  broom::tidy(model) %>%
+    filter(term != "(Intercept)") %>%
+    mutate(group_var = pain_group_var, predictor = pvar, odds_ratio = exp(estimate)) %>%
+    dplyr::select(group_var, predictor, term, estimate, std.error, statistic, p.value, odds_ratio)
+}) %>%
+  mutate(adj_p = p.adjust(p.value, method = "BH"))
+
+pain.regression_results
+write.csv(pain.regression_results,
+          here("Output", "Metadata", "pain_group_logistic_univariate.csv"), row.names = FALSE)
+```
+
+# 7. KDQOL-36 scoring
+
+R port of RAND `kdqol13.sas` (Spritzer 2000). It is adapted for SF items that are **already recoded
+to 0-100, higher = better** (as in the RAND-scored KDQOL file). The SAS recode/reverse steps are
+skipped. Raw response categories are back-calculated only where NEMC scoring needs them (SF1, SF7, SF8).
+
+Items come from `metadata_grouped` (the KDQOL xlsx merged in section 2). If those SF columns are
+missing, the chunk falls back to `Data/Patient_Data/ps_demo_sample_metadata.csv`, the file the old
+DemographicsTable.Rmd used.
+
+```{r}
+score_kdqol13 <- function(df) {
+  sf_cols <- grep("^SF\\d", names(df), value = TRUE)
+
+  # "." = SAS-style missing; force every SF item to numeric
+  d <- as.data.frame(lapply(df[sf_cols], function(x) {
+    x <- trimws(as.character(x))
+    x[x %in% c(".", "", "NA")] <- NA
+    as.numeric(x)
+  }))
+
+  # SAS mean(of ...): mean of non-missing items, NA only if all missing
+  m <- function(...) {
+    r <- rowMeans(cbind(...), na.rm = TRUE)
+    r[is.nan(r)] <- NA
+    r
+  }
+  # SAS dummy: 1 if x == v, 0 if x non-missing and != v, NA if missing
+  dum <- function(x, v) as.numeric(abs(x - v) < 1e-6)
+
+  # sanity check: items should already sit on the 0-100 grid (SF16 is the raw yes/no skip item)
+  chk <- setdiff(sf_cols, "SF16")
+  bad <- vapply(chk, function(v) any(d[[v]] < 0 | d[[v]] > 100, na.rm = TRUE), logical(1))
+  if (any(bad)) warning("Values outside 0-100 in: ", paste(chk[bad], collapse = ", "),
+                        " -- check whether these items are still raw.")
+
+  with(d, {
+    # --- corrections from the SAS program ---
+    # 1. Sexual function skip: SF16 == 1 (not sexually active) -> SF16A/B missing
+    SF16A[!is.na(SF16) & SF16 == 1] <- NA
+    SF16B[!is.na(SF16) & SF16 == 1] <- NA
+    # 2. SF14L/SF14M (dialysis-type items): SAS takes max of RAW responses (= more bothered),
+    #    which on the reversed 0-100 scale is the MIN.
+    SF14LM <- suppressWarnings(pmin(SF14L, SF14M, na.rm = TRUE))
+
+    # --- KDQOL kidney-disease-targeted scales ---
+    out <- data.frame(
+      kdqol_burden4  = m(SF12A, SF12B, SF12C, SF12D),
+      kdqol_social3  = m(SF13A, SF13C, SF13E),
+      kdqol_cogfun3  = m(SF13B, SF13D, SF13F),
+      kdqol_symp12   = m(SF14A, SF14B, SF14C, SF14D, SF14E, SF14F,
+                         SF14G, SF14H, SF14I, SF14J, SF14K, SF14LM),
+      kdqol_effect8  = m(SF15A, SF15B, SF15C, SF15D, SF15E, SF15F, SF15G, SF15H),
+      kdqol_sexfunc2 = m(SF16A, SF16B),
+      kdqol_sleep4   = m(SF17, SF18A, SF18B, SF18C),
+      kdqol_socsup2  = m(SF19A, SF19B),
+      kdqol_work2    = m(SF20, SF21),
+      kdqol_encourg2 = m(SF24A, SF24B),
+      kdqol_ovhealth = SF22,   # overall health rating
+      kdqol_ptsatis  = SF23)   # patient satisfaction
+
+    # --- SF-36 scales (RAND scoring) ---
+    out$sf36_phyfun10 <- m(SF3A, SF3B, SF3C, SF3D, SF3E, SF3F, SF3G, SF3H, SF3I, SF3J)
+    out$sf36_rolep4   <- m(SF4A, SF4B, SF4C, SF4D)
+    out$sf36_pain2    <- m(SF7, SF8)
+    out$sf36_genh5    <- m(SF1, SF11A, SF11B, SF11C, SF11D)
+    out$sf36_emot5    <- m(SF9B, SF9C, SF9D, SF9F, SF9H)
+    out$sf36_rolee3   <- m(SF5A, SF5B, SF5C)
+    out$sf36_socfun2  <- m(SF6, SF10)
+    out$sf36_enfat4   <- m(SF9A, SF9E, SF9G, SF9I)
+
+    # --- NEMC pain & general health (need raw categories) ---
+    i1 <- round(5 - SF1 / 25)   # raw 1 = excellent ... 5 = poor
+    i7 <- round(6 - SF7 / 20)   # raw 1 = none ... 6 = very severe
+    i8 <- round(5 - SF8 / 25)   # raw 1 = not at all ... 5 = extremely
+
+    I1SF <- (c(5.0, 4.4, 3.4, 2.0, 1.0)[i1] - 1) * 25
+    I7SF <- (c(6.0, 5.4, 4.2, 3.1, 2.2, 1.0)[i7] - 1) * 20
+    I8SF <- ifelse(is.na(i8), NA,
+            ifelse(!is.na(i7),
+                   ifelse(i8 == 1 & i7 == 1, 6, ifelse(i8 == 1, 5, 6 - i8)),
+                   c(6.0, 4.75, 3.5, 2.25, 1.0)[i8]))
+    I8SF <- (I8SF - 1) * 20
+
+    out$sf36_sfpain  <- m(I7SF, I8SF)
+    out$sf36_sfgenh5 <- m(I1SF, SF11A, SF11B, SF11C, SF11D)
+
+    # --- SF-36 z-scores, T-scores, composites (NEMC norms) ---
+    PF_Z <- (out$sf36_phyfun10 - 84.52404) / 22.89490
+    RP_Z <- (out$sf36_rolep4   - 81.19907) / 33.79729
+    BP_Z <- (out$sf36_sfpain   - 75.49196) / 23.55879
+    GH_Z <- (out$sf36_sfgenh5  - 72.21316) / 20.16964
+    EM_Z <- (out$sf36_emot5    - 74.84212) / 18.01189
+    RE_Z <- (out$sf36_rolee3   - 81.29467) / 33.02717
+    SF_Z <- (out$sf36_socfun2  - 83.59753) / 22.37642
+    EN_Z <- (out$sf36_enfat4   - 61.05453) / 20.86942
+
+    out$sf36_PF_T <- 50 + PF_Z * 10
+    out$sf36_RP_T <- 50 + RP_Z * 10
+    out$sf36_BP_T <- 50 + BP_Z * 10
+    out$sf36_GH_T <- 50 + GH_Z * 10
+    out$sf36_EM_T <- 50 + EM_Z * 10
+    out$sf36_RE_T <- 50 + RE_Z * 10
+    out$sf36_SF_T <- 50 + SF_Z * 10
+    out$sf36_EN_T <- 50 + EN_Z * 10
+
+    out$sf36_PCS <- 50 + 10 * (PF_Z * 0.42402 + RP_Z * 0.35119 + BP_Z * 0.31754 +
+                               GH_Z * 0.24954 + EM_Z * -0.22069 + RE_Z * -0.19206 +
+                               SF_Z * -0.00753 + EN_Z * 0.02877)
+    out$sf36_MCS <- 50 + 10 * (PF_Z * -0.22999 + RP_Z * -0.12329 + BP_Z * -0.09731 +
+                               GH_Z * -0.01571 + EM_Z * 0.48581 + RE_Z * 0.43407 +
+                               SF_Z * 0.26876 + EN_Z * 0.23534)
+
+    # --- SF-12 composites (NEMC) ---
+    pcs <- (
+      dum(SF3B, 0)  * -7.23216 + dum(SF3B, 50) * -3.45555 +
+      dum(SF3D, 0)  * -6.24397 + dum(SF3D, 50) * -2.73557 +
+      dum(SF4B, 0)  * -4.61617 + dum(SF4C, 0)  * -5.51747 +
+      dum(SF8, 0)   * -11.25544 + dum(SF8, 25) * -8.38063 +
+      dum(SF8, 50)  * -6.50522  + dum(SF8, 75) * -3.80130 +
+      dum(SF1, 0)   * -8.37399 + dum(SF1, 25)  * -5.56461 +
+      dum(SF1, 50)  * -3.02396 + dum(SF1, 75)  * -1.31872 +
+      dum(SF9E, 0)  * -2.44706 + dum(SF9E, 20) * -2.02168 +
+      dum(SF9E, 40) * -1.61850 + dum(SF9E, 60) * -1.14387 + dum(SF9E, 80) * -0.42251 +
+      dum(SF10, 0)  * -0.33682 + dum(SF10, 25) * -0.94342 +
+      dum(SF10, 50) * -0.18043 + dum(SF10, 75) *  0.11038 +
+      dum(SF5B, 0)  *  3.04365 + dum(SF5C, 0)  *  2.32091 +
+      dum(SF9D, 0)  *  3.46638 + dum(SF9D, 20) *  2.90426 +
+      dum(SF9D, 40) *  2.37241 + dum(SF9D, 60) *  1.36689 + dum(SF9D, 80) * 0.66514 +
+      dum(SF9F, 0)  *  4.61446 + dum(SF9F, 20) *  3.41593 +
+      dum(SF9F, 40) *  2.34247 + dum(SF9F, 60) *  1.28044 + dum(SF9F, 80) * 0.41188)
+    mcs <- (
+      dum(SF3B, 0)  *  3.93115 + dum(SF3B, 50) *  1.86840 +
+      dum(SF3D, 0)  *  2.68282 + dum(SF3D, 50) *  1.43103 +
+      dum(SF4B, 0)  *  1.44060 + dum(SF4C, 0)  *  1.66968 +
+      dum(SF8, 0)   *  1.48619 + dum(SF8, 25)  *  1.76691 +
+      dum(SF8, 50)  *  1.49384 + dum(SF8, 75)  *  0.90384 +
+      dum(SF1, 0)   * -1.71175 + dum(SF1, 25)  * -0.16891 +
+      dum(SF1, 50)  *  0.03482 + dum(SF1, 75)  * -0.06064 +
+      dum(SF9E, 0)  * -6.02409 + dum(SF9E, 20) * -4.88962 +
+      dum(SF9E, 40) * -3.29805 + dum(SF9E, 60) * -1.65178 + dum(SF9E, 80) * -0.92057 +
+      dum(SF10, 0)  * -6.29724 + dum(SF10, 25) * -8.26066 +
+      dum(SF10, 50) * -5.63286 + dum(SF10, 75) * -3.13896 +
+      dum(SF5B, 0)  * -6.82672 + dum(SF5C, 0)  * -5.69921 +
+      dum(SF9D, 0)  * -10.19085 + dum(SF9D, 20) * -7.92717 +
+      dum(SF9D, 40) * -6.31121 + dum(SF9D, 60) * -4.09842 + dum(SF9D, 80) * -1.94949 +
+      dum(SF9F, 0)  * -16.15395 + dum(SF9F, 20) * -10.77911 +
+      dum(SF9F, 40) * -8.09914 + dum(SF9F, 60) * -4.59055 + dum(SF9F, 80) * -1.95934)
+    out$sf12_PCS <- pcs + 56.57706
+    out$sf12_MCS <- mcs + 60.75781
+
+    rownames(out) <- rownames(df)
+    out
+  })
+}
+```
+
+Score every subject x visit and attach the scores to the metadata
+```{r}
+kdqol_csv  <- here("Data", "Patient_Data", "ps_demo_sample_metadata.csv")
+read_kdqol_csv <- function() {
+  df <- read.csv(kdqol_csv, row.names = 1, na.strings = c(".", "", "NA"), check.names = FALSE)
+  list(input = df,
+       keys  = tibble(SUBJECT_ID = sub("F\\.\\d+$", "", rownames(df)),
+                      visit      = as.numeric(sub(".*\\.", "", rownames(df)))))
+}
+
+sf_needed <- c("SF1", "SF7", "SF8", "SF11A", "SF12A", "SF14L", "SF14M", "SF16", "SF22", "SF24A")
+if (all(sf_needed %in% names(metadata_grouped))) {
+  kdqol_source <- "metadata_grouped"
+  kdqol_in <- list(input = metadata_grouped,
+                   keys  = metadata_grouped %>% dplyr::select(SUBJECT_ID, visit))
+} else {
+  kdqol_source <- "ps_demo_sample_metadata.csv"
+  kdqol_in <- read_kdqol_csv()
+}
+message("KDQOL items scored from: ", kdqol_source)
+
+score_with_keys <- function(k) {
+  bind_cols(k$keys, score_kdqol13(k$input)) %>%
+    mutate(SUBJECT_ID = as.character(SUBJECT_ID), visit = as.numeric(as.character(visit))) %>%
+    distinct(SUBJECT_ID, visit, .keep_all = TRUE)
+}
+kdqol_scores <- score_with_keys(kdqol_in)
+
+metadata_kdqol <- metadata_grouped %>%
+  mutate(SUBJECT_ID = as.character(SUBJECT_ID), visit = as.numeric(as.character(visit))) %>%
+  left_join(kdqol_scores, by = c("SUBJECT_ID", "visit"))
+
+summary(kdqol_scores %>% dplyr::select(kdqol_symp12, kdqol_effect8, kdqol_burden4, kdqol_sleep4,
+                                       kdqol_ovhealth, sf36_genh5, sf36_enfat4, sf12_PCS, sf12_MCS))
+```
+
+QC: when the items came from `metadata_grouped`, do the scores match the old csv-based scoring?
+`max_abs_diff` should be ~0 for every scale.
+```{r}
+if (kdqol_source == "metadata_grouped" && file.exists(kdqol_csv)) {
+  old_scores <- score_with_keys(read_kdqol_csv())
+  joined <- inner_join(kdqol_scores, old_scores, by = c("SUBJECT_ID", "visit"), suffix = c(".new", ".old"))
+  scales <- setdiff(names(kdqol_scores), c("SUBJECT_ID", "visit"))
+  tibble(scale = scales,
+         n_compared = map_int(scales, ~ sum(!is.na(joined[[paste0(.x, ".new")]]) & !is.na(joined[[paste0(.x, ".old")]]))),
+         max_abs_diff = map_dbl(scales, ~ suppressWarnings(max(abs(joined[[paste0(.x, ".new")]] - joined[[paste0(.x, ".old")]]), na.rm = TRUE))))
+}
+```
+
+
+# 8. Demographics table (Table 1)
+
+> CHANGED: the cohort is now built from `metadata_grouped` (visit 1, subjects with a V3 pain score)
+> instead of `sample_data(KTR_ps_css_mmuphin.rds)`, so this script no longer depends on the
+> microbiome pipeline. The QC chunk at the end compares the two cohorts when the phyloseq object exists.
+
+## 8.1 Build one row per subject
+```{r}
+demo_wide <- metadata_grouped %>%
+  mutate(PROMIS.57...Pain.Interference_TScore =
+           suppressWarnings(as.numeric(PROMIS.57...Pain.Interference_TScore))) %>%
+  group_by(SUBJECT_ID) %>%
+  mutate(Pain_V1 = PROMIS.57...Pain.Interference_TScore[visit == 1][1],
+         Pain_V3 = PROMIS.57...Pain.Interference_TScore[visit == 3][1]) %>%
+  ungroup() %>%
+  filter(visit == 1) %>%
+  left_join(delta_pain_df, by = "SUBJECT_ID")
+
+demo_df <- demo_wide %>%
+  dplyr::select(
+    SubjectID = SUBJECT_ID,
+    `Sex at Birth` = sex_at_birth,
+    BMI = BMI_base,
+    Visit = visit,
+    Age = age_base,
+    `Race/Ethnicity` = race_eth,
+    `CKD Cause` = CKD_casue_text,
+    `Dialysis Type` = dial_type,
+    `High Risk Protocol` = hrprot,
+    `Hx Smoking` = hx_smoke,
+    `Hx Alcohol` = hx_ETOH,
+    `Hx Depression` = hx_Dep,
+    `Hx Anxiety` = hx_Anx,
+    `Hx DM` = hx_DM,
+    `Hx HTN` = hx_HTN,
+    `Hx Obesity` = hx_Obes,
+    `Hx Sleep Apnea` = hx_Slp_ap,
+    `Pain Group` = group_PROMIS.57...Pain.Interference_TScore,
+    `Pain Change (V3-V1)` = delta_pain,
+    `Pain V1` = Pain_V1,
+    `Pain V3` = Pain_V3,
+    Education = edu_base,
+    `Marital Status` = marital_status_base,
+    `GFR V1` = CKD_epi_eGFR1,
+    `GFR V3` = CKD_epi_eGFR3,
+    `BUN V1` = s_bun_v1,
+    `BUN V3` = bunv3,
+    `CR V1` = s_cr_v1,
+    `CR V3` = s_cr_v3)
+```
+
+## 8.2 Recode categorical variables
+```{r}
+intrinsic   <- c("FSGS", "membranous neph", "chronic tubulo-interstitial disease", "MPGN",
+                 "IGA", "IGA neph", "GN")
+autoimmune  <- c("SLE", "Goodpasture's", "ectopic kidney", "Litium tox", "PCDK",
+                 "congeital anomoly vs. antibiotic toxicity")
+
+demo_defined <- demo_df %>%
+  mutate(
+    `Sex at Birth` = case_when(`Sex at Birth` <= 0 ~ "Male",
+                               `Sex at Birth` <= 1 ~ "Female"),
+    `Race/Ethnicity` = case_when(
+      `Race/Ethnicity` <= 1 ~ "Asian",
+      `Race/Ethnicity` <= 2 ~ "Black or African American",
+      `Race/Ethnicity` <= 3 ~ "Native Hawaiian or Pacific Islander",
+      `Race/Ethnicity` <= 4 ~ "White",
+      `Race/Ethnicity` <= 5 ~ "Latinx/Latino",
+      `Race/Ethnicity` <= 6 ~ "Native American or Alaskan Native"),
+    # NOTE (not changed): "HTN/DM" is grouped with Unknown
+    `CKD Cause` = case_when(
+      `CKD Cause` %in% c("UNK", "HTN/DM") ~ "Unknown",
+      `CKD Cause` == "HTN"                ~ "Hypertension",
+      `CKD Cause` == "DM"                 ~ "Diabetes",
+      `CKD Cause` %in% intrinsic          ~ "Intrinsic (glomerular, tubolinterstitial)",
+      `CKD Cause` %in% autoimmune         ~ "Autoimmune, congenital, or toxic"),
+    `Dialysis Type` = case_when(`Dialysis Type` <= 0 ~ "None yet",
+                                `Dialysis Type` <= 1 ~ "Hemodialysis",
+                                `Dialysis Type` <= 2 ~ "Peritoneal"),
+    # NOTE: education codes > 2 become NA
+    Education = suppressWarnings(as.numeric(na_if(as.character(Education), "."))),
+    Education = case_when(is.na(Education) ~ NA_character_,
+                          Education <= 0 ~ "High School or <",
+                          Education <= 1 ~ "Trade School",
+                          Education <= 2 ~ "Some College"),
+    `Marital Status` = case_when(`Marital Status` <= 0 ~ "Single",
+                                 `Marital Status` <= 1 ~ "Married",
+                                 `Marital Status` <= 2 ~ "Divorced/Widowed"))
+```
+
+## 8.3 Summary + test helpers
+
+Statistics (Table 1 and Table 2 legend):
+values are mean ± SD (continuous) or n (%) (categorical). PI vs NPI is tested with Wilcoxon
+rank-sum tests for continuous variables and Fisher's exact tests for two-level categorical
+variables. For categorical variables with more than two levels (race/ethnicity, CKD cause,
+dialysis type, education, marital status), each category is compared against all other
+categories combined with Fisher's exact test. P-values are unadjusted.
+
+```{r}
+# continuous: mean +/- SD
+fmt_cont <- function(x) {
+  x <- suppressWarnings(as.numeric(x)); x <- x[!is.na(x)]
+  if (length(x) == 0) return(NA_character_)
+  if (is.na(sd(x))) sprintf("%.1f ± NA", mean(x)) else sprintf("%.1f ± %.1f", mean(x), sd(x))
+}
+
+# categorical: n (% of non-missing)
+fmt_cat <- function(x, level) {
+  x <- as.character(x)
+  denom <- sum(!is.na(x))
+  if (denom == 0) return(NA_character_)
+  n <- sum(x == level, na.rm = TRUE)
+  sprintf("%d (%.1f%%)", n, 100 * n / denom)
+}
+
+fmt_p <- function(p) {
+  if (is.null(p) || length(p) == 0 || is.na(p)) return("")
+  if (p < 0.001) return("<0.001")
+  sprintf("%.3f", p)
+}
+
+# Wilcoxon rank-sum, PI vs NPI
+safe_wilcox_p <- function(data, value_col, group_col = "Pain Group") {
+  dat <- tibble(v = suppressWarnings(as.numeric(data[[value_col]])), g = data[[group_col]]) %>%
+    filter(!is.na(v), !is.na(g))
+  if (nrow(dat) == 0 || n_distinct(dat$g) < 2 || n_distinct(dat$v) < 2) return(NA_real_)
+  tryCatch(suppressWarnings(wilcox.test(v ~ g, data = dat)$p.value), error = function(e) NA_real_)
+}
+
+# Fisher's exact, this category vs all other categories, PI vs NPI.
+# For a two-level variable this is the ordinary 2 x 2 test.
+fisher_level_p <- function(data, col, level, group_col = "Pain Group") {
+  dat <- tibble(x = as.character(data[[col]]), g = data[[group_col]]) %>% filter(!is.na(x), !is.na(g))
+  if (nrow(dat) == 0 || n_distinct(dat$g) < 2) return(NA_real_)
+  tab <- table(droplevels(factor(dat$g)), factor(dat$x == level, levels = c(FALSE, TRUE)))
+  tryCatch(fisher.test(tab)$p.value, error = function(e) NA_real_)
+}
+```
+
+## 8.4 Table 1
+Each categorical level gets its own row and its own p-value. Header rows stay blank.
+Categories with no subjects in either group are dropped.
+```{r}
+header_row <- function(label) tibble(Row = label, type = "header", col = NA_character_, level = NA_character_)
+cont_row   <- function(label, col) tibble(Row = label, type = "cont", col = col, level = NA_character_)
+bin_row    <- function(label, col, level = "1") tibble(Row = label, type = "cat", col = col, level = level)
+multi      <- function(label, col, levels) bind_rows(header_row(label),
+                                                     tibble(Row = levels, type = "cat", col = col, level = levels))
+
+table_spec <- bind_rows(
+  header_row("PROMIS Pain TScore"),
+  cont_row("Pain Change (V3-V1)", "Pain Change (V3-V1)"),
+  cont_row("Visit 1", "Pain V1"),
+  cont_row("Visit 3", "Pain V3"),
+  multi("Race/Ethnicity", "Race/Ethnicity",
+        c("Asian", "Black or African American", "Latinx/Latino", "White",
+          "Native Hawaiian or Pacific Islander", "Native American or Alaskan Native")),
+  multi("CKD Cause", "CKD Cause",
+        c("Unknown", "Hypertension", "Diabetes",
+          "Intrinsic (glomerular, tubolinterstitial)", "Autoimmune, congenital, or toxic")),
+  bin_row("High Risk Protocol", "High Risk Protocol"),
+  multi("Dialysis Type", "Dialysis Type", c("None yet", "Hemodialysis", "Peritoneal")),
+  header_row("Past Medical History"),
+  bin_row("Smoking", "Hx Smoking"),
+  bin_row("Alcohol", "Hx Alcohol"),
+  bin_row("Depression", "Hx Depression"),
+  bin_row("Anxiety", "Hx Anxiety"),
+  bin_row("DM", "Hx DM"),
+  bin_row("HTN", "Hx HTN"),
+  bin_row("Sleep Apnea", "Hx Sleep Apnea"),
+  bin_row("Obesity", "Hx Obesity"),
+  cont_row("BMI", "BMI"),
+  cont_row("Age", "Age"),
+  multi("Sex at Birth", "Sex at Birth", c("Male", "Female")),
+  multi("Education", "Education", c("High School or <", "Trade School", "Some College")),
+  multi("Marital Status", "Marital Status", c("Single", "Married", "Divorced/Widowed")),
+  cont_row("GFR V1", "GFR V1"), cont_row("GFR V3", "GFR V3"),
+  cont_row("BUN V1", "BUN V1"), cont_row("BUN V3", "BUN V3"),
+  cont_row("CR V1", "CR V1"),   cont_row("CR V3", "CR V3"))
+
+demo_final <- demo_defined %>% filter(!is.na(`Pain Change (V3-V1)`))   # TXP010 has no V3 pain score
+
+group_defs <- list("Normal/Decreased" = filter(demo_final, `Pain Group` == "NPI"),
+                   "High/Increased"   = filter(demo_final, `Pain Group` == "PI"))
+group_ns <- sapply(group_defs, nrow)
+
+# drop category rows nobody falls into (e.g. a race/ethnicity not present in this cohort)
+level_present <- pmap_lgl(table_spec, function(Row, type, col, level) {
+  type != "cat" || any(as.character(demo_final[[col]]) == level, na.rm = TRUE)
+})
+table_spec <- table_spec[level_present, ]
+
+summarise_row <- function(dat, type, col, level) {
+  switch(type, header = "", cont = fmt_cont(dat[[col]]), cat = fmt_cat(dat[[col]], level))
+}
+
+demo_table2 <- table_spec %>%
+  mutate(
+    `Normal/Decreased` = pmap_chr(list(type, col, level), ~ summarise_row(group_defs[["Normal/Decreased"]], ..1, ..2, ..3)),
+    `High/Increased`   = pmap_chr(list(type, col, level), ~ summarise_row(group_defs[["High/Increased"]],   ..1, ..2, ..3)),
+    `P value` = pmap_chr(list(type, col, level), function(type, col, level) {
+      switch(type, header = "",
+             cont = fmt_p(safe_wilcox_p(demo_final, col)),
+             cat  = fmt_p(fisher_level_p(demo_final, col, level)))
+    })) %>%
+  dplyr::select(Row, `Normal/Decreased`, `High/Increased`, `P value`) %>%
+  rename(!!paste0("Normal/Decreased (n=", group_ns[["Normal/Decreased"]], ")") := `Normal/Decreased`,
+         !!paste0("High/Increased (n=",   group_ns[["High/Increased"]],   ")") := `High/Increased`)
+
+demo_table2
+write_excel_csv(demo_table2, here("Output", "table1_demographics_pval.csv"))   # UTF-8 BOM so Excel shows "±"
+```
+
+> Sex at birth has two levels, so Male and Female show the **same** p-value: it is one 2 x 2 test.
+
+## 8.5 QC - does this cohort match the microbiome cohort?
+Run after 02 has produced the phyloseq object. `in_table_not_ps` should be empty.
+`in_ps_not_table` may list subjects without a pain group / V3 pain score (e.g. TXP010).
+Those were also excluded from the old table, so that is expected.
+```{r}
+ps_path <- here("Output", "Phyloseq_obj", "KTR_ps_css_mmuphin.rds")
+if (file.exists(ps_path)) {
+  ps_ids <- unique(as.character(phyloseq::sample_data(readRDS(ps_path))$SUBJECT_ID))
+  table_ids <- demo_final$SubjectID[!is.na(demo_final$`Pain Group`)]
+  list(in_table_not_ps = setdiff(table_ids, ps_ids),
+       in_ps_not_table = setdiff(ps_ids, table_ids))
+}
+```
+
+# 9. Table 2 - kidney function, KDQOL and PROMIS by pain group, pre vs post transplant
+
+Same cohort and groups as Table 1. At each visit, PI vs NPI is compared with a Wilcoxon rank-sum test
+(unadjusted). Stars on the PI cell: `*` p < 0.05, `**` p < 0.001.
+
+> NOTE: "General Health" uses the RAND SF-36 general health scale (`sf36_genh5`). The NEMC-scored
+> version (`sf36_sfgenh5`) is also computed if that is what the old table used. Change `col` below to switch.
+
+```{r}
+cohort <- demo_final %>% transmute(SUBJECT_ID = as.character(SubjectID), group = as.character(`Pain Group`))
+by_visit <- function(v) metadata_kdqol %>% filter(visit == v) %>% inner_join(cohort, by = "SUBJECT_ID")
+v1_df <- by_visit(1)
+v3_df <- by_visit(3)
+
+promis <- function(domain) paste0("PROMIS.57...", domain, "_TScore")
+
+# section, label, pre (data, column), post (data, column)
+table2_spec <- tribble(
+  ~section,              ~label,                                                ~pre_col,             ~post_df, ~post_col,
+  "Kidney Function",     "Serum creatinine (mg/dL)",                            "s_cr_v1",            "v1",     "s_cr_v3",
+  "Kidney Function",     "Blood Urea Nitrogen (mg/dL)",                         "s_bun_v1",           "v1",     "bunv3",
+  "Kidney Function",     "Estimated glomerular filtration rate (mL/min/1.73m2)", "CKD_epi_eGFR1",      "v1",     "CKD_epi_eGFR3",
+  "KDQoL-SF domains",    "Symptoms/Problems",                                   "kdqol_symp12",       "v3",     "kdqol_symp12",
+  "KDQoL-SF domains",    "Effects of Kidney Disease",                           "kdqol_effect8",      "v3",     "kdqol_effect8",
+  "KDQoL-SF domains",    "Burden of Kidney Disease",                            "kdqol_burden4",      "v3",     "kdqol_burden4",
+  "KDQoL-SF domains",    "Sleep",                                               "kdqol_sleep4",       "v3",     "kdqol_sleep4",
+  "KDQoL-SF domains",    "Overall Health",                                      "kdqol_ovhealth",     "v3",     "kdqol_ovhealth",
+  "KDQoL-SF domains",    "General Health",                                      "sf36_genh5",         "v3",     "sf36_genh5",
+  "KDQoL-SF domains",    "Energy/Fatigue",                                      "sf36_enfat4",        "v3",     "sf36_enfat4",
+  "KDQoL-SF domains",    "SF-12 Physical Health Composite",                     "sf12_PCS",           "v3",     "sf12_PCS",
+  "KDQoL-SF domains",    "SF-12 Mental Health Composite",                       "sf12_MCS",           "v3",     "sf12_MCS",
+  "PROMIS-57 domains",   "Pain Interference",                                   promis("Pain.Interference"),  "v3", promis("Pain.Interference"),
+  "PROMIS-57 domains",   "Fatigue",                                             promis("Fatigue"),            "v3", promis("Fatigue"),
+  "PROMIS-57 domains",   "Anxiety",                                             promis("Anxiety.Fear"),       "v3", promis("Anxiety.Fear"),
+  "PROMIS-57 domains",   "Depression",                                          promis("Depression.Sadness"), "v3", promis("Depression.Sadness"),
+  "PROMIS-57 domains",   "Sleep Disturbance",                                   promis("Sleep.Disturbance"),  "v3", promis("Sleep.Disturbance"),
+  "PROMIS-57 domains",   "Physical Function",                                   promis("Physical.Function"),  "v3", promis("Physical.Function"),
+  "PROMIS-57 domains",   "Satisfaction with participation in social roles",
+                                                    promis("Ability.to.Participate.in.Social.Roles.Activities"), "v3",
+                                                    promis("Ability.to.Participate.in.Social.Roles.Activities"))
+
+missing_cols <- setdiff(c(table2_spec$pre_col, table2_spec$post_col), names(metadata_kdqol))
+if (length(missing_cols)) stop("Columns not found in metadata_kdqol: ", paste(missing_cols, collapse = ", "))
+
+stars <- function(p) if (is.na(p)) "" else if (p < 0.001) "**" else if (p < 0.05) "*" else ""
+
+compare_groups <- function(df, col) {
+  p <- safe_wilcox_p(df, col, group_col = "group")
+  tibble(NPI = fmt_cont(df[[col]][df$group == "NPI"]),
+         PI  = fmt_cont(df[[col]][df$group == "PI"]),
+         p   = p)
+}
+
+table2_stats <- table2_spec %>%
+  mutate(pre  = map(pre_col, ~ compare_groups(v1_df, .x)),
+         post = map2(post_df, post_col, ~ compare_groups(if (.x == "v1") v1_df else v3_df, .y))) %>%
+  unnest_wider(pre, names_sep = "_") %>%
+  unnest_wider(post, names_sep = "_")
+
+n_npi <- sum(cohort$group == "NPI"); n_pi <- sum(cohort$group == "PI")
+
+table2_display <- table2_stats %>%
+  transmute(Section = section, Variable = label,
+            !!paste0("Pre NPI (n=", n_npi, ")")  := pre_NPI,
+            !!paste0("Pre PI (n=", n_pi, ")")    := paste0(pre_PI, map_chr(pre_p, stars)),
+            `Pre p`  = map_chr(pre_p, fmt_p),
+            !!paste0("Post NPI (n=", n_npi, ")") := post_NPI,
+            !!paste0("Post PI (n=", n_pi, ")")   := paste0(post_PI, map_chr(post_p, stars)),
+            `Post p` = map_chr(post_p, fmt_p))
+
+table2_display
+write_excel_csv(table2_display, here("Output", "table2_clinical_pre_post.csv"))
+```

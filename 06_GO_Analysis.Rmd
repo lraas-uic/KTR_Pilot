@@ -1,0 +1,195 @@
+---
+title: "06 - GO Term Analysis (Fig S3)"
+output: html_notebook
+---
+
+Replaces `KO_GO.Rmd` (the analysis was always GO terms; KO labels were leftovers).
+
+Requires: HUMAnN GO tables `go_cpm_unstratified_b1/b2.tsv` (renormed after regrouping),
+`phyloseq_metadata3.csv` (from 02).
+
+Produces:
+
+* **Fig S3** `fig_S3` (`go_pain_plot` / `go_group_plot`) -> `Output/Figures/FigS3_GO_terms.pdf`
+* `Output/Metadata/humann_barplot_metadata_header.tsv` - metadata header used for the Fig 4 `humann_barplot` call
+
+Renamed from KO_GO.Rmd: `Maaslin_KO1` -> `Maaslin_GO1`, `maaslin_ko_filt` -> `maaslin_go1_sig`,
+`Maaslin_results` (GO group) -> `maaslin_go2_sig`; output folders `MaAsLin2_KO1` -> `MaAsLin2_GO1` and
+`MaAsLin2_Enzymes_PainGroup` -> `MaAsLin2_GO2` (the old name collided with an enzyme model folder).
+
+# 1. Libraries
+```{r}
+library(here)
+library(tidyverse)
+library(Maaslin2)
+library(patchwork)
+library(GO.db)
+library(AnnotationDbi)   # masks dplyr::select -> always use dplyr::select below
+```
+
+# 2. GO table
+```{r}
+read_humann_t <- function(f) {
+  t_df <- as.data.frame(t(read_tsv(f, show_col_types = FALSE)))
+  colnames(t_df) <- as.character(t_df[1, ])
+  t_df[-1, , drop = FALSE]
+}
+
+go_merged <- bind_rows(read_humann_t(here("Output", "Functional_Tables", "go_cpm_unstratified_b1.tsv")),
+                       read_humann_t(here("Output", "Functional_Tables", "go_cpm_unstratified_b2.tsv")))
+go_merged[is.na(go_merged)] <- 0
+
+sra <- read.csv(here("Data", "MetaData", "SraRunTable.csv"), stringsAsFactors = FALSE) %>%
+  mutate(across(c(Run, biospecimen_repository_sample_id), ~ trimws(as.character(.x))))
+run_to_sample <- setNames(sra$biospecimen_repository_sample_id, sra$Run)
+sample_to_run <- setNames(sra$Run, sra$biospecimen_repository_sample_id)
+
+rownames(go_merged) <- run_to_sample[rownames(go_merged)]
+go_merged[] <- lapply(go_merged, as.numeric)
+
+go_table <- go_merged[, !colnames(go_merged) %in% "UNGROUPED", drop = FALSE]
+go_table <- go_table[rowSums(go_table) > 0, , drop = FALSE]
+
+drop_samples <- c("TXP009F.1",                                        # unpaired after TXP009F.3 dropped
+                  "TXP001F.1", "TXP001F.3", "TXP005F.1", "TXP005F.3",
+                  "BIO013F.1", "BIO013F.3",                           # no V1 fecal sample
+                  "TXP017F.1", "TXP017F.3", "BIO003F.1", "BIO003F.3",
+                  "BIO019F.1", "BIO019F.3")                           # read depth <1M
+go_table <- go_table[!rownames(go_table) %in% drop_samples, , drop = FALSE]
+```
+
+Align to metadata (subjects with V1 and V3)
+```{r}
+metadata_raw <- read.csv(here("Output", "Metadata", "phyloseq_metadata3.csv"), stringsAsFactors = FALSE) %>%
+  column_to_rownames("X")
+metadata_raw$sample_id <- trimws(rownames(metadata_raw))
+metadata_raw$Run <- sample_to_run[metadata_raw$sample_id]
+
+metadata <- metadata_raw %>%
+  filter(visit != "2") %>%
+  group_by(SUBJECT_ID) %>%
+  filter(all(c("1", "3") %in% as.character(visit))) %>%
+  ungroup() %>%
+  filter(sample_id %in% rownames(go_table)) %>%
+  column_to_rownames("sample_id")
+
+common_samples <- intersect(rownames(go_table), rownames(metadata))
+length(common_samples)
+go_table <- go_table[common_samples, , drop = FALSE]
+metadata <- metadata[common_samples, , drop = FALSE]
+stopifnot(all(rownames(go_table) == rownames(metadata)))
+```
+
+Metadata header for `humann_barplot` (Fig 4) - same sample set as above
+```{r}
+humann_meta <- metadata %>%
+  mutate(PainGroup = group_PROMIS.57...Pain.Interference_TScore) %>%
+  dplyr::select(Run, PainGroup, visit, Batch) %>%
+  filter(!is.na(Run))
+
+meta_mat <- rbind(c("# Pathway", humann_meta$Run),
+                  c("PainGroup", humann_meta$PainGroup),
+                  c("visit",     humann_meta$visit),
+                  c("Batch",     humann_meta$Batch))
+
+write.table(meta_mat, here("Output", "Metadata", "humann_barplot_metadata_header.tsv"),
+            sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
+```
+
+Filter: mean >= 10 CPM (0.001%) and present in >= 2 samples; label columns "GO:xxxxxxx|term"
+```{r}
+keep <- colMeans(go_table) >= 10 & colSums(go_table > 0) >= 2
+go_table_filt <- go_table[, keep]
+
+go_ids   <- str_extract(colnames(go_table_filt), "GO:\\d{7}")
+go_terms <- AnnotationDbi::mapIds(GO.db, keys = go_ids, column = "TERM", keytype = "GOID", multiVals = "first")
+colnames(go_table_filt) <- make.unique(ifelse(is.na(go_terms), colnames(go_table_filt),
+                                              paste0(go_ids, "|", go_terms)))
+```
+
+# 3. MaAsLin2 models
+LOG transform, no normalization, random intercept per subject, Batch as fixed effect, NPI = reference.
+```{r}
+go_data <- as.data.frame(t(go_table_filt))
+
+build_go_meta <- function(predictor) {
+  df <- as.data.frame(metadata)[colnames(go_data), , drop = FALSE]
+  df$visit        <- as.factor(df$visit)
+  df$age_base     <- as.numeric(df$age_base)
+  df$BMI_base     <- as.numeric(df$BMI_base)
+  df$sex_at_birth <- as.factor(df$sex_at_birth)
+  df$Batch        <- as.factor(df$Batch)
+  if (predictor == "P57_Pain") {
+    df$P57_Pain <- as.numeric(df$PROMIS.57...Pain.Interference_TScore)
+  } else {
+    df$P57_Pain_group <- relevel(as.factor(df$group_PROMIS.57...Pain.Interference_TScore), ref = "NPI")
+  }
+  dplyr::select(df, SUBJECT_ID, visit, all_of(predictor), Batch, BMI_base, age_base, sex_at_birth)
+}
+
+run_go_maaslin <- function(predictor, out_name) {
+  set.seed(12345)
+  Maaslin2(input_data = go_data, input_metadata = build_go_meta(predictor),
+           output = here("Output", out_name),
+           fixed_effects = c("visit", predictor, "Batch", "BMI_base", "age_base", "sex_at_birth"),
+           random_effects = "SUBJECT_ID",
+           min_abundance = 0, min_prevalence = 0, max_significance = 1,
+           normalization = "NONE", transform = "LOG",
+           plot_heatmap = FALSE, plot_scatter = FALSE)
+  read_tsv(here("Output", out_name, "all_results.tsv"), show_col_types = FALSE)
+}
+```
+
+## GO ~ Pain + visit + age + BMI + sex + Batch + (1 | Participant)
+```{r}
+Maaslin_GO1 <- run_go_maaslin("P57_Pain", "MaAsLin2_GO1")
+maaslin_go1_sig <- Maaslin_GO1 %>% filter(metadata == "P57_Pain", qval < 0.25) %>% column_to_rownames("feature")
+```
+
+## GO ~ PainGroup + visit + age + BMI + sex + Batch + (1 | Participant)
+```{r}
+Maaslin_GO2 <- run_go_maaslin("P57_Pain_group", "MaAsLin2_GO2")
+maaslin_go2_sig <- Maaslin_GO2 %>% filter(metadata == "P57_Pain_group", qval < 0.25) %>% column_to_rownames("feature")
+```
+
+# 4. Fig S3 - top 10 GO terms (by q-value) per model
+MaAsLin2 rewrites feature names (`GO:0000001|...` -> `GO.0000001...`), so the GO ID is re-extracted
+and annotated with term + ontology.
+```{r}
+annotate_go <- function(sig_df) {
+  out <- sig_df %>%
+    rownames_to_column("GO_raw") %>%
+    mutate(GOID = str_replace(str_extract(GO_raw, "GO\\.\\d{7}"), "GO\\.", "GO:"))
+  ids <- unique(na.omit(out$GOID))
+  lookup <- AnnotationDbi::select(GO.db, keys = ids, columns = c("TERM", "ONTOLOGY"), keytype = "GOID") %>%
+    distinct()
+  left_join(out, lookup, by = "GOID")
+}
+
+make_go_dotplot <- function(annot_df, title, top_n = 10) {
+  plot_df <- annot_df %>%
+    filter(!is.na(TERM)) %>%
+    arrange(qval) %>%
+    slice_head(n = top_n) %>%
+    arrange(desc(coef)) %>%                       # order positive -> negative
+    mutate(TERM = factor(TERM, levels = rev(TERM)))
+
+  ggplot(plot_df, aes(x = coef, y = TERM)) +
+    geom_point(aes(size = -log10(qval), color = ONTOLOGY)) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    labs(x = "MaAsLin coefficient", y = NULL, size = "-log10(q-value)", color = "Ontology", title = title) +
+    theme_bw()
+}
+
+maaslin_go1_annot <- annotate_go(maaslin_go1_sig)
+maaslin_go2_annot <- annotate_go(maaslin_go2_sig)
+
+go_pain_plot  <- make_go_dotplot(maaslin_go1_annot, "Top GO terms associated with Pain Score")
+go_group_plot <- make_go_dotplot(maaslin_go2_annot, "Top GO terms associated with Pain Group")
+
+fig_S3 <- go_pain_plot / go_group_plot
+fig_S3
+
+# NEW save; adjust size / layout to match the submitted figure
+ggsave(here("Output", "Figures", "FigS3_GO_terms.pdf"), plot = fig_S3, width = 9, height = 9, units = "in")
+```

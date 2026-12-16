@@ -1,0 +1,306 @@
+---
+title: "02 - Taxonomic Processing (Kraken2/Bracken -> phyloseq -> CSS -> MMUPHin)"
+output: html_notebook
+---
+
+Combines the old `Kraken_Microbiome_Analysis.Rmd` and `mmuphin_bracken.Rmd`.
+Metabolite columns are **no longer** joined into the metadata (moved to 08).
+
+Requires (from 01): `phyloseq_metadata.csv`, `metadata_grouped.rds`, `delta_pain_df.rds`
+
+Produces:
+
+* `Output/Counts/raw_counts.csv`
+* `Output/Metadata/phyloseq_metadata2.csv`, `phyloseq_metadata3.csv`
+* `Output/Phyloseq_obj/KTR_ps.rds` (raw counts, all visits)
+* `Output/Phyloseq_obj/KTR_ps_css_filt.rds` (V1/V3 paired, filtered, CSS)
+* `Output/Phyloseq_obj/KTR_ps_css_mmuphin.rds` (**`ps_css_adj`** - used by 03, 08)
+
+# 1. Libraries
+```{r}
+library(here)
+library(tidyverse)
+library(phyloseq)
+library(metagMisc)   # phyloseq_transform_css
+library(MMUPHin)
+library(vegan)
+library(ggrepel)
+library(scales)
+```
+
+# 2. Bracken counts (both batches)
+
+Batch 1 = SRR27016866-SRR27016977 (BIO prefix); Batch 2 = SRR27016978-SRR27017069 (TXP prefix).
+```{r}
+sra_meta <- read_csv(here("Data", "MetaData", "SraRunTable.csv"), show_col_types = FALSE)
+
+# Read every Bracken output in `folder` that belongs to `run_ids`;
+# returns a sample x taxon matrix (new_est_reads), rownames = biospecimen IDs
+read_bracken_batch <- function(folder, run_ids) {
+  batch_meta <- sra_meta %>% filter(Run %in% run_ids)
+  files <- list.files(here("Data", "Microbiome_Data", "Bracken", folder),
+                      full.names = TRUE, pattern = "_bracken_output\\.txt$")
+  runs  <- str_extract(basename(files), "SRR\\d+")
+  keep  <- runs %in% batch_meta$Run
+  id_map <- setNames(batch_meta$biospecimen_repository_sample_id, batch_meta$Run)
+
+  map2_dfr(files[keep], id_map[runs[keep]],
+           ~ read_delim(.x, delim = "\t", show_col_types = FALSE) %>% mutate(Sample = .y)) %>%
+    dplyr::select(Sample, name, new_est_reads) %>%
+    pivot_wider(names_from = name, values_from = new_est_reads,
+                values_fill = list(new_est_reads = 0)) %>%
+    column_to_rownames("Sample")
+}
+
+Batch1_counts <- read_bracken_batch("Bracken_Output_B1", paste0("SRR2701", 6866:6977))
+Batch2_counts <- read_bracken_batch("Bracken_Output_B2", paste0("SRR2701", 6978:7069))
+```
+
+Merge batches on shared taxa
+```{r}
+common_columns <- intersect(colnames(Batch1_counts), colnames(Batch2_counts))
+Count_data <- rbind(Batch1_counts[, common_columns], Batch2_counts[, common_columns])
+write.csv(Count_data, here("Output", "Counts", "raw_counts.csv"))
+
+Batch_info <- bind_rows(tibble(SampleID = rownames(Batch1_counts), Batch = 1),
+                        tibble(SampleID = rownames(Batch2_counts), Batch = 2)) %>%
+  as.data.frame()
+```
+
+# 3. Taxonomy table from the Kraken2 reports
+
+Lineage is filled down the report: each species row inherits the most recent domain/phylum/.../genus
+above it (sub-ranks such as G1 overwrite the genus, as in the original loop).
+
+> CHANGED: vectorised replacement for the row-by-row `add_row()` loop (much faster).
+> Checklist item: compare against the old `species_table2` with `all.equal()`.
+
+```{r}
+parse_kraken_report_species <- function(data) {
+  rank <- as.character(data[[4]])
+  name <- trimws(as.character(data[[6]]))
+  at   <- function(pattern) if_else(grepl(pattern, rank), name, NA_character_)
+
+  tibble(rank = rank,
+         Kingdom = at("^D[0-9]*$"), Phylum = at("^P[0-9]*$"), Class  = at("^C[0-9]*$"),
+         Order   = at("^O[0-9]*$"), Family = at("^F[0-9]*$"), Genus  = at("^G[0-9]*$"),
+         Species = if_else(rank == "S", name, NA_character_)) %>%
+    fill(Kingdom, Phylum, Class, Order, Family, Genus, .direction = "down") %>%
+    filter(rank == "S") %>%
+    dplyr::select(-rank)
+}
+
+kraken_files <- list.files(here("Data", "Microbiome_Data", "Kraken", "Kraken_Output_B1"),
+                           full.names = TRUE, pattern = "_kraken_report\\.txt$")
+
+species_table <- map_dfr(kraken_files,
+                         ~ parse_kraken_report_species(read_tsv(.x, col_names = FALSE, show_col_types = FALSE)))
+
+species_table2 <- species_table %>%
+  filter(Species %in% colnames(Count_data)) %>%
+  distinct(Species, .keep_all = TRUE) %>%
+  mutate(Kingdom = "Bacteria") %>%
+  as.data.frame()
+rownames(species_table2) <- species_table2$Species
+```
+
+# 4. Sample metadata
+
+## 4.1 Post-host-removal read depth (Bowtie2)
+```{r}
+postbowtie_depth_all <- bind_rows(
+  read_tsv(here("Data", "Microbiome_Data", "bowtie2", "bowtie_nonhost_depths_batch1.tsv"),
+           show_col_types = FALSE) %>% mutate(Batch = "1"),
+  read_tsv(here("Data", "Microbiome_Data", "bowtie2", "bowtie_nonhost_depths_batch2.tsv"),
+           show_col_types = FALSE) %>% mutate(Batch = "2")) %>%
+  left_join(sra_meta %>% dplyr::select(Run, biospecimen_repository_sample_id),
+            by = c("SampleID" = "Run")) %>%
+  mutate(SampleID = biospecimen_repository_sample_id,
+         visit    = as.numeric(str_extract(SampleID, "(?<=F\\.)\\d+")),
+         SampleID = str_remove(SampleID, "F\\.\\d+$")) %>%
+  dplyr::select(-biospecimen_repository_sample_id) %>%
+  dplyr::rename(SUBJECT_ID = SampleID, depth = non_host_pairs)
+```
+
+## 4.2 Build metadata3 (clinical + batch + PROMIS groups + delta pain + depth)
+```{r}
+metadata <- read.csv(here("Output", "Metadata", "phyloseq_metadata.csv")) %>%
+  mutate(SUBJECT_ID = as.character(SUBJECT_ID),
+         visit = as.numeric(as.character(visit)),
+         SampleID = paste0(SUBJECT_ID, "F.", visit))
+
+Batch_info_clean <- Batch_info %>%
+  mutate(SampleID = as.character(SampleID)) %>%
+  filter(SampleID %in% metadata$SampleID) %>%
+  distinct(SampleID, .keep_all = TRUE)
+
+metadata2 <- metadata %>%
+  left_join(Batch_info_clean, by = "SampleID") %>%
+  dplyr::select(-any_of("X")) %>%
+  column_to_rownames("SampleID")
+write.csv(metadata2, here("Output", "Metadata", "phyloseq_metadata2.csv"))
+
+# Objects saved by 01
+metadata_grouped <- readRDS(here("Output", "Metadata", "metadata_grouped.rds"))
+delta_pain_df    <- readRDS(here("Output", "Metadata", "delta_pain_df.rds"))
+
+metadata_grouped_clean <- metadata_grouped %>%
+  mutate(SUBJECT_ID = as.character(SUBJECT_ID), visit = as.numeric(as.character(visit))) %>%
+  dplyr::select(SUBJECT_ID, visit,
+                group_PROMIS.57...Pain.Interference_TScore,
+                group_PROMIS.57...Ability.to.Participate.in.Social.Roles.Activities_TScore,
+                group_PROMIS.57...Physical.Function_TScore,
+                group_PROMIS.57...Anxiety.Fear_TScore,
+                group_PROMIS.57...Sleep.Disturbance_TScore,
+                group_PROMIS.57...Depression.Sadness_TScore) %>%
+  distinct(SUBJECT_ID, visit, .keep_all = TRUE)
+
+delta_pain_clean <- delta_pain_df %>%
+  mutate(SUBJECT_ID = as.character(SUBJECT_ID)) %>%
+  distinct(SUBJECT_ID, .keep_all = TRUE)
+
+depth_clean <- postbowtie_depth_all %>%
+  mutate(SUBJECT_ID = as.character(SUBJECT_ID), visit = as.numeric(as.character(visit))) %>%
+  dplyr::select(SUBJECT_ID, visit, depth) %>%
+  distinct(SUBJECT_ID, visit, .keep_all = TRUE)
+
+metadata3 <- metadata2 %>%
+  rownames_to_column("SampleID") %>%
+  mutate(SUBJECT_ID = as.character(SUBJECT_ID), visit = as.numeric(as.character(visit))) %>%
+  left_join(metadata_grouped_clean, by = c("SUBJECT_ID", "visit")) %>%
+  left_join(delta_pain_clean,       by = "SUBJECT_ID") %>%
+  left_join(depth_clean,            by = c("SUBJECT_ID", "visit"))
+
+stopifnot(!any(grepl("\\.x$|\\.y$", colnames(metadata3))))   # no accidental duplicate columns
+
+metadata3 <- metadata3 %>%
+  mutate(SampleID = paste0(SUBJECT_ID, "F.", visit)) %>%
+  column_to_rownames("SampleID")
+
+write.csv(metadata3, here("Output", "Metadata", "phyloseq_metadata3.csv"))
+```
+
+# 5. Raw phyloseq object
+```{r}
+Count_data_filt <- Count_data %>% filter(rownames(Count_data) %in% rownames(metadata3))
+
+taxonomy_matrix <- as.matrix(species_table2[, c("Kingdom", "Phylum", "Class", "Order",
+                                                "Family", "Genus", "Species")])
+
+physeq <- phyloseq(otu_table(Count_data_filt, taxa_are_rows = FALSE),
+                   sample_data(metadata3),
+                   tax_table(taxonomy_matrix))
+saveRDS(physeq, here("Output", "Phyloseq_obj", "KTR_ps.rds"))
+```
+
+# 6. Clean, pair, filter, normalize
+
+```{r}
+ps_raw <- physeq
+ps_raw <- subset_taxa(ps_raw, Species != "Homo sapiens")      # remove residual host reads
+ps_raw <- prune_taxa(taxa_sums(ps_raw) > 0, ps_raw)
+```
+
+QC - read depth after host removal (justifies the low-depth exclusions)
+```{r}
+meta_depth <- data.frame(sample_data(ps_raw))
+low_depth  <- meta_depth %>% filter(visit != 2, depth < 1e6)
+
+meta_depth %>%
+  filter(visit != 2) %>%
+  ggplot(aes(x = "", y = depth)) +
+  geom_violin(trim = FALSE, alpha = 0.5, color = "gray") +
+  geom_jitter(width = 0.08, size = 2, alpha = 0.8, color = "gray") +
+  geom_hline(yintercept = 1e6, linetype = "dashed", color = "red") +
+  geom_hline(yintercept = 5e5, linetype = "dotted", color = "pink") +
+  geom_text_repel(data = low_depth, aes(label = SUBJECT_ID), size = 3,
+                  max.overlaps = Inf, color = "black") +
+  scale_y_log10(labels = comma) +
+  labs(x = "", y = "Post-host read depth (log10 scale)",
+       title = "Bowtie-cleaned read depth (Visits 1 and 3)") +
+  theme_classic(base_size = 11)
+```
+
+Keep V1/V3, subjects with both visits, drop low-depth subjects (both visits)
+```{r}
+ps_raw_v1v3 <- subset_samples(ps_raw, visit %in% c(1, 3))
+ps_raw_v1v3 <- prune_taxa(taxa_sums(ps_raw_v1v3) > 0, ps_raw_v1v3)
+sample_data(ps_raw_v1v3)$visit <- factor(sample_data(ps_raw_v1v3)$visit, levels = c(1, 3))
+
+paired_ids <- names(which(table(sample_data(ps_raw_v1v3)$SUBJECT_ID) == 2))
+ps_v1v3 <- prune_samples(sample_data(ps_raw_v1v3)$SUBJECT_ID %in% paired_ids, ps_raw_v1v3)
+
+samples_to_remove <- c("TXP009F.1", "TXP009F.3", "TXP017F.1", "TXP017F.3",
+                       "BIO003F.1", "BIO003F.3", "BIO019F.1", "BIO019F.3")
+ps_v1v3_filt_depth <- prune_samples(!(sample_names(ps_v1v3) %in% samples_to_remove), ps_v1v3)
+```
+
+Prevalence (>= 2 samples) and mean relative abundance (>= 0.01%) filters, then CSS
+```{r}
+otu_mat <- as(otu_table(ps_v1v3_filt_depth), "matrix")
+if (!taxa_are_rows(ps_v1v3_filt_depth)) otu_mat <- t(otu_mat)
+ps_v1v3_prevk2 <- prune_taxa(rowSums(otu_mat > 0) >= 2, ps_v1v3_filt_depth)
+
+ps_rel_abundance <- transform_sample_counts(ps_v1v3_prevk2, function(x) x / sum(x))
+taxa_means <- taxa_sums(ps_rel_abundance) / nsamples(ps_rel_abundance)
+ps_meanRA_0.01pct <- prune_taxa(taxa_means >= 1e-4, ps_v1v3_prevk2)   # 1e-4 = 0.01%
+
+ps.css.01pct <- phyloseq_transform_css(ps_meanRA_0.01pct, norm = TRUE, log = FALSE)
+
+# round to pseudo-counts for MMUPHin
+otu_round <- round(as(otu_table(ps.css.01pct), "matrix"))
+otu_table(ps.css.01pct) <- otu_table(otu_round, taxa_are_rows = taxa_are_rows(ps.css.01pct))
+```
+
+# 7. MMUPHin batch correction
+```{r}
+meta_v1v3 <- data.frame(sample_data(ps.css.01pct))[colnames(otu_round), , drop = FALSE]
+stopifnot(all(rownames(meta_v1v3) == colnames(otu_round)))
+
+meta_v1v3$Batch <- factor(meta_v1v3$Batch)
+meta_v1v3$visit <- factor(meta_v1v3$visit, levels = c(1, 3))
+
+fit_tax <- adjust_batch(feature_abd = otu_round, batch = "Batch",
+                        data = meta_v1v3, control = list(verbose = TRUE))
+taxa_ra_adj <- fit_tax$feature_abd_adj
+```
+
+QC - Bray-Curtis PCoA and PERMANOVA before vs after correction
+(batch R² should drop; visit R² should be preserved)
+```{r}
+plot_batch_pcoa <- function(dist_obj, title) {
+  pc  <- cmdscale(dist_obj, k = 2, eig = TRUE)
+  var <- round(100 * pc$eig / sum(pc$eig[pc$eig > 0]), 1)
+  data.frame(PC1 = pc$points[, 1], PC2 = pc$points[, 2],
+             Batch = meta_v1v3$Batch, visit = meta_v1v3$visit) %>%
+    ggplot(aes(PC1, PC2, color = Batch, shape = visit)) +
+    geom_point(size = 3) +
+    stat_ellipse(aes(group = Batch), linetype = 2) +
+    theme_classic() +
+    labs(title = title, x = paste0("PCoA1 (", var[1], "%)"), y = paste0("PCoA2 (", var[2], "%)"))
+}
+
+dist_before <- vegdist(t(otu_round),   method = "bray")
+dist_after  <- vegdist(t(taxa_ra_adj), method = "bray")
+
+plot_batch_pcoa(dist_before, "Before MMUPHin batch correction")
+plot_batch_pcoa(dist_after,  "After MMUPHin batch correction")
+
+adonis_before <- adonis2(dist_before ~ Batch, data = meta_v1v3, permutations = 999)
+adonis_after  <- adonis2(dist_after  ~ Batch, data = meta_v1v3, permutations = 999)
+adonis_visit_before <- adonis2(dist_before ~ visit, data = meta_v1v3, permutations = 999,
+                               strata = meta_v1v3$SUBJECT_ID)
+adonis_visit_after  <- adonis2(dist_after  ~ visit, data = meta_v1v3, permutations = 999,
+                               strata = meta_v1v3$SUBJECT_ID)
+adonis_before; adonis_after; adonis_visit_before; adonis_visit_after
+```
+
+# 8. Save
+```{r}
+ps_css_adj <- prune_taxa(rownames(taxa_ra_adj), ps.css.01pct)
+otu_table(ps_css_adj) <- otu_table(taxa_ra_adj, taxa_are_rows = TRUE)
+ps_css_adj
+
+saveRDS(ps.css.01pct, here("Output", "Phyloseq_obj", "KTR_ps_css_filt.rds"))
+saveRDS(ps_css_adj,   here("Output", "Phyloseq_obj", "KTR_ps_css_mmuphin.rds"))
+```

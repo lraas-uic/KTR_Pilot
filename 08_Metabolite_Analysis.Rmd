@@ -1,0 +1,438 @@
+---
+title: "08 - Serum Metabolite Analysis (all metabolite work; not in the current paper)"
+output: html_notebook
+---
+
+Consolidates every metabolite analysis that used to be spread across `MetaboliteAnalysis.Rmd`,
+`Kraken_Microbiome_Analysis.Rmd` (metabolite join into metadata3) and `Microbiome_Analysis.Rmd`
+(sections 5 "Metabolites + Microbes" and 6 "Metabolites + Pain"). No other script depends on this one.
+
+Requires: metabolite xlsx (n = 16), `phyloseq_metadata3.csv` and `KTR_ps_css_mmuphin.rds` (from 02).
+
+Sections:
+
+1. Clean, log-transform skewed analytes, V3 - V1 deltas -> `merged_meta_metabolites`
+2. Trajectories (`metab_plot`) and change statistics (overall / within group / between groups)
+3. Attach metabolites to the microbiome phyloseq object
+4. Microbes ~ metabolite (24 MaAsLin2 runs, each in its own folder)
+5. Metabolite ~ pain and ~ pain group (kynurenine and SCFA panels)
+
+# 1. Libraries
+```{r}
+library(here)
+library(tidyverse)
+library(readxl)
+library(phyloseq)
+library(Maaslin2)
+library(patchwork)
+```
+
+# 2. Data prep
+```{r}
+metab_xlsx <- here("Data", "Metabolite_Data", "Metabolites data (n=16) KYN MSC864_Table_4-5.xlsx")
+raw_metabolites_kyn  <- read_xlsx(metab_xlsx, sheet = "Table 4")
+raw_metabolites_scfa <- read_xlsx(metab_xlsx, sheet = "Table 5")
+
+cleaned_metabolites <- raw_metabolites_kyn %>%
+  filter(!if_all(3:4, ~ .x == ".")) %>%                 # samples with no KYN measurements
+  dplyr::select(-`Dopamine (ng/ml)`) %>%                # not detected in any sample
+  left_join(raw_metabolites_scfa, by = "Sample Name") %>%
+  mutate(across(3:14, as.numeric)) %>%
+  filter(!is.na(visit)) %>%                             # drop lost-to-follow-up rows
+  dplyr::rename(SUBJECT_ID = `Sample Name`) %>%
+  mutate(SUBJECT_ID = sub("V.*", "", SUBJECT_ID))
+
+write_csv(cleaned_metabolites, here("Data", "Metabolite_Data", "cleaned_metabolites.csv"))
+
+metab_cols <- c("QA (ng/ml)", "3HK (ng/ml)", "Neopterin (ng/ml)", "Seratonin (ng/ml)",
+                "KynA (ng/ml)", "Kyn (ng/ml)", "Trp (ng/ml)", "Kyn/Trp (molar ratio, %)",
+                "PA (uM)", "BA (uM)", "iVA (uM)", "AA (uM)")
+```
+
+QC - skewness raw vs log (decides which analytes are log-transformed)
+```{r}
+skewness <- function(x) {                                # Fisher-Pearson, moment-based
+  x <- x[!is.na(x)]
+  (sum((x - mean(x))^3) / length(x)) / (sum((x - mean(x))^2) / length(x))^(3/2)
+}
+
+skew_stats <- cleaned_metabolites %>%
+  pivot_longer(all_of(metab_cols), names_to = "Metabolite", values_to = "Raw") %>%
+  filter(!is.na(Raw), Raw > 0) %>%
+  group_by(Metabolite) %>%
+  summarise(raw_skew = round(skewness(Raw), 2), log_skew = round(skewness(log(Raw)), 2), .groups = "drop")
+skew_stats
+
+skew_stats %>%
+  pivot_longer(c(raw_skew, log_skew), names_to = "Type", values_to = "Skewness") %>%
+  mutate(Type = if_else(Type == "raw_skew", "Raw", "Log-transformed")) %>%
+  ggplot(aes(x = reorder(Metabolite, Skewness), y = Skewness, fill = Type)) +
+  geom_col(position = "dodge") +
+  geom_hline(yintercept = c(-1, 1), linetype = "dashed", color = "gray40") +
+  coord_flip() +
+  scale_fill_manual(values = c("Raw" = "#9ED8DB", "Log-transformed" = "#B80F0A")) +
+  labs(x = NULL, y = "Skewness", title = "Skewness by Metabolite: Raw vs. Log-Transformed",
+       subtitle = "Dashed lines mark |skew| = 1") +
+  theme_minimal(base_size = 12)
+```
+
+Log-transform skewed analytes (serotonin and tryptophan stay raw), then V3 - V1 deltas
+(for `_log` columns the delta is a log fold change)
+```{r}
+skewed_cols <- setdiff(metab_cols, c("Seratonin (ng/ml)", "Trp (ng/ml)"))
+
+cleaned_metabolites <- cleaned_metabolites %>%
+  mutate(across(all_of(skewed_cols), ~ log(as.numeric(.x)), .names = "{.col}_log"))
+
+delta_metabolites <- cleaned_metabolites %>%
+  filter(visit %in% c(1, 3)) %>%
+  group_by(SUBJECT_ID) %>%
+  filter(all(c(1, 3) %in% visit)) %>%
+  ungroup() %>%
+  pivot_wider(id_cols = SUBJECT_ID, names_from = visit,
+              values_from = -c(SUBJECT_ID, visit), names_glue = "{.value}_V{visit}")
+
+for (col_v3 in grep("_V3$", names(delta_metabolites), value = TRUE)) {
+  delta_metabolites[[paste0("delta_", sub("_V3$", "", col_v3))]] <-
+    delta_metabolites[[col_v3]] - delta_metabolites[[sub("_V3$", "_V1", col_v3)]]
+}
+
+cleaned_metabolites_delta <- cleaned_metabolites %>%
+  left_join(delta_metabolites %>% dplyr::select(SUBJECT_ID, starts_with("delta_")), by = "SUBJECT_ID")
+```
+
+Join clinical metadata (same subject exclusions as the microbiome analyses)
+```{r}
+metadata <- read.csv(here("Output", "Metadata", "phyloseq_metadata3.csv")) %>%
+  dplyr::select(-X) %>%
+  mutate(SUBJECT_ID = trimws(as.character(SUBJECT_ID)), visit = as.numeric(visit))
+
+merged_meta_metabolites <- cleaned_metabolites_delta %>%
+  inner_join(metadata, by = c("SUBJECT_ID", "visit")) %>%
+  filter(visit != 2, !SUBJECT_ID %in% c("TXP001", "TXP005", "TXP009", "TXP017", "BIO003", "BIO019"))
+```
+
+# 3. Metabolite trajectories by pain group
+```{r}
+group_col <- "group_PROMIS.57...Pain.Interference_TScore"
+scfa_raw  <- c("PA (uM)", "BA (uM)", "iVA (uM)", "AA (uM)")
+
+long_data_paired <- merged_meta_metabolites %>%
+  pivot_longer(all_of(metab_cols), names_to = "Metabolite", values_to = "Concentration") %>%
+  filter(visit %in% c(1, 3)) %>%
+  mutate(Concentration = suppressWarnings(as.numeric(Concentration))) %>%
+  group_by(SUBJECT_ID, Metabolite) %>%
+  filter(n_distinct(visit[!is.na(Concentration)]) == 2) %>%
+  ungroup() %>%
+  mutate(Panel = if_else(Metabolite %in% scfa_raw, "Bile Acids", "Kynurenine Pathway"))
+
+group_counts <- long_data_paired %>% distinct(SUBJECT_ID, .data[[group_col]]) %>% count(.data[[group_col]])
+legend_labels <- setNames(paste0(group_counts[[group_col]], " (n = ", group_counts$n, ")"), group_counts[[group_col]])
+
+traj_plot <- function(panel, title, nrow, x_lab) {
+  ggplot(filter(long_data_paired, Panel == panel),
+         aes(x = visit, y = Concentration, group = SUBJECT_ID, color = as.factor(.data[[group_col]]))) +
+    geom_line() + geom_point() +
+    scale_color_manual(values = c("PI" = "#B80F0A", "NPI" = "#9ED8DB"), labels = legend_labels) +
+    scale_x_continuous(breaks = c(1, 3)) +
+    facet_wrap(~ Metabolite, scales = "free_y", nrow = nrow) +
+    labs(x = x_lab, y = "Concentration", color = "Pain Group", title = title) +
+    theme_minimal() +
+    theme(axis.text = element_text(color = "black", size = 14),
+          axis.title = element_text(color = "black", size = 14),
+          strip.text = element_text(face = "bold", color = "black", size = 11),
+          legend.position = "bottom",
+          plot.title = element_text(face = "bold", color = "black", size = 16, hjust = 0.5))
+}
+
+metab_plot <- traj_plot("Bile Acids", "Short Chain Fatty Acids", 1, NULL) /
+  traj_plot("Kynurenine Pathway", "Kynurenine Pathway", 2, "Visit") +
+  plot_layout(guides = "collect", heights = c(1, 2)) &
+  theme(legend.position = "bottom")
+metab_plot
+```
+
+Change statistics, V1 -> V3 (paired t on deltas + Wilcoxon signed-rank sensitivity; BH within panel)
+```{r}
+change_cols <- c("QA (ng/ml)_log", "3HK (ng/ml)_log", "Neopterin (ng/ml)_log", "Seratonin (ng/ml)",
+                 "KynA (ng/ml)_log", "Kyn (ng/ml)_log", "Trp (ng/ml)", "Kyn/Trp (molar ratio, %)_log",
+                 "PA (uM)_log", "BA (uM)_log", "iVA (uM)_log", "AA (uM)_log")
+scfa_cols_log <- c("PA (uM)_log", "BA (uM)_log", "iVA (uM)_log", "AA (uM)_log")
+stopifnot(all(c(change_cols, group_col) %in% names(merged_meta_metabolites)))
+
+long_change <- merged_meta_metabolites %>%
+  mutate(visit = as.numeric(visit)) %>%
+  filter(visit %in% c(1, 3)) %>%
+  dplyr::select(SUBJECT_ID, visit, group = all_of(group_col), all_of(change_cols)) %>%
+  pivot_longer(all_of(change_cols), names_to = "Metabolite", values_to = "value") %>%
+  mutate(value = as.numeric(value)) %>%
+  filter(is.finite(value))
+
+# pain group must be fixed within subject; one row per subject x metabolite x visit
+bad_groups <- long_change %>% distinct(SUBJECT_ID, group) %>% count(SUBJECT_ID) %>% filter(n > 1)
+if (nrow(bad_groups) > 0) stop("Pain group differs between visits for: ", paste(bad_groups$SUBJECT_ID, collapse = ", "))
+stopifnot(nrow(long_change %>% count(SUBJECT_ID, Metabolite, visit) %>% filter(n > 1)) == 0)
+
+deltas <- long_change %>%
+  pivot_wider(id_cols = c(SUBJECT_ID, group, Metabolite), names_from = visit,
+              values_from = value, names_prefix = "V") %>%
+  filter(!is.na(V1), !is.na(V3)) %>%
+  mutate(delta = V3 - V1,
+         group = factor(group, levels = c("NPI", "PI")),
+         is_log = str_detect(Metabolite, "_log$"),
+         panel = if_else(Metabolite %in% scfa_cols_log, "SCFA", "Kynurenine"))
+
+deltas %>% count(Metabolite, group) %>% pivot_wider(names_from = group, values_from = n)
+
+summarise_change <- function(d) {
+  tt <- t.test(d$delta)
+  wx <- suppressWarnings(wilcox.test(d$delta))
+  tibble(n = nrow(d), mean_delta = mean(d$delta), ci_low = tt$conf.int[1], ci_high = tt$conf.int[2],
+         p_t = tt$p.value, p_wilcox = wx$p.value)
+}
+add_fold_change <- function(res) {   # exp(mean log delta) = geometric mean fold change V3/V1
+  res %>% mutate(fold_change = if_else(is_log, exp(mean_delta), NA_real_),
+                 fc_ci_low   = if_else(is_log, exp(ci_low),     NA_real_),
+                 fc_ci_high  = if_else(is_log, exp(ci_high),    NA_real_))
+}
+bh_within <- function(res, ...) {
+  res %>% group_by(...) %>%
+    mutate(q_t = p.adjust(p_t, "BH"), q_wilcox = p.adjust(p_wilcox, "BH")) %>% ungroup()
+}
+
+change_overall <- deltas %>%
+  group_by(panel, Metabolite, is_log) %>% group_modify(~ summarise_change(.x)) %>% ungroup() %>%
+  bh_within(panel) %>% add_fold_change() %>% arrange(panel, p_t)
+
+change_by_group <- deltas %>%
+  group_by(group, panel, Metabolite, is_log) %>% group_modify(~ summarise_change(.x)) %>% ungroup() %>%
+  bh_within(group, panel) %>% add_fold_change() %>% arrange(group, panel, p_t)
+
+change_between <- deltas %>%
+  group_by(panel, Metabolite, is_log) %>%
+  group_modify(~ {
+    tt <- t.test(delta ~ group, data = .x)
+    wx <- suppressWarnings(wilcox.test(delta ~ group, data = .x))
+    tibble(n_NPI = sum(.x$group == "NPI"), n_PI = sum(.x$group == "PI"),
+           diff_PI_minus_NPI = unname(tt$estimate[2] - tt$estimate[1]),
+           ci_low = -tt$conf.int[2], ci_high = -tt$conf.int[1],
+           p_t = tt$p.value, p_wilcox = wx$p.value)
+  }) %>% ungroup() %>%
+  bh_within(panel) %>%
+  mutate(ratio_of_fc = if_else(is_log, exp(diff_PI_minus_NPI), NA_real_),
+         rfc_ci_low  = if_else(is_log, exp(ci_low),  NA_real_),
+         rfc_ci_high = if_else(is_log, exp(ci_high), NA_real_)) %>%
+  arrange(panel, p_t)
+
+out_dir <- here("Output", "Metabolite_Change")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+write_csv(change_overall,  file.path(out_dir, "change_overall.csv"))
+write_csv(change_by_group, file.path(out_dir, "change_by_group.csv"))
+write_csv(change_between,  file.path(out_dir, "change_between_groups.csv"))
+change_overall; change_by_group; change_between
+```
+
+# 4. Attach metabolites to the microbiome phyloseq object
+
+Column names go through `make.names()` (e.g. `3HK (ng/ml)_log` -> `X3HK..ng.ml._log`), which is the
+form the old microbiome-metabolite code used.
+```{r}
+metab_join_cols <- c(metab_cols, paste0(skewed_cols, "_log"),
+                     paste0("delta_", metab_cols), paste0("delta_", skewed_cols, "_log"))
+
+metabolites_clean <- merged_meta_metabolites %>%
+  mutate(SUBJECT_ID = as.character(SUBJECT_ID), visit = as.numeric(as.character(visit))) %>%
+  dplyr::select(SUBJECT_ID, visit, all_of(metab_join_cols)) %>%
+  distinct(SUBJECT_ID, visit, .keep_all = TRUE)
+names(metabolites_clean) <- make.names(names(metabolites_clean))
+
+ps_css_adj <- readRDS(here("Output", "Phyloseq_obj", "KTR_ps_css_mmuphin.rds"))
+
+sd_with_metab <- data.frame(sample_data(ps_css_adj)) %>%
+  rownames_to_column("SampleID") %>%
+  mutate(SUBJECT_ID = as.character(SUBJECT_ID), visit_num = as.numeric(as.character(visit))) %>%
+  left_join(metabolites_clean, by = c("SUBJECT_ID", "visit_num" = "visit")) %>%
+  dplyr::select(-visit_num) %>%
+  column_to_rownames("SampleID")
+stopifnot(!any(grepl("\\.x$|\\.y$", names(sd_with_metab))))
+
+sample_data(ps_css_adj) <- sample_data(sd_with_metab)
+ps_v1 <- subset_samples(ps_css_adj, visit == 1)
+```
+
+# 5. Microbes ~ metabolite (MaAsLin2)
+
+Two model types per metabolite (all: LOG transform on taxa, covariates BMI + age + sex):
+
+* **visit**: OTU ~ metabolite + visit + covariates + (1 | SUBJECT_ID), subjects with the metabolite at both visits
+* **delta**: OTU(V1) ~ Δmetabolite + covariates (baseline microbes vs change in metabolite)
+
+> CHANGED: each run writes to its own folder `Output/MaAsLin2_metab_microbe/<term>` (previously all 24
+> overwrote `Output/MaAsLin2_results_Metabolites`). AA now uses the stored `AA (uM)_log` column
+> (identical to the old in-line `log(AA)`).
+
+```{r}
+metab_models <- tribble(
+  ~term,                 ~source_col,                             ~type,    ~q_cut,
+  "QA_log",              "QA..ng.ml._log",                        "visit",  0.25,
+  "HK_log",              "X3HK..ng.ml._log",                      "visit",  0.25,
+  "Neopterin_log",       "Neopterin..ng.ml._log",                 "visit",  0.25,
+  "Serotonin",           "Seratonin..ng.ml.",                     "visit",  0.25,
+  "KynA_log",            "KynA..ng.ml._log",                      "visit",  0.25,
+  "Kyn_log",             "Kyn..ng.ml._log",                       "visit",  0.25,
+  "Trp",                 "Trp..ng.ml.",                           "visit",  0.30,
+  "Kyn_Trp_log",         "Kyn.Trp..molar.ratio...._log",          "visit",  0.25,
+  "AA_log",              "AA..uM._log",                           "visit",  0.30,
+  "BA_log",              "BA..uM._log",                           "visit",  0.30,
+  "PA_log",              "PA..uM._log",                           "visit",  0.25,
+  "iVA_log",             "iVA..uM._log",                          "visit",  0.25,
+  "delta_QA_log",        "delta_QA..ng.ml._log",                  "delta",  0.25,
+  "delta_3HK_log",       "delta_3HK..ng.ml._log",                 "delta",  0.25,
+  "delta_Neopterin_log", "delta_Neopterin..ng.ml._log",           "delta",  0.25,
+  "delta_Serotonin",     "delta_Seratonin..ng.ml.",               "delta",  0.25,
+  "delta_KynA_log",      "delta_KynA..ng.ml._log",                "delta",  0.25,
+  "delta_Kyn_log",       "delta_Kyn..ng.ml._log",                 "delta",  0.25,
+  "delta_Trp",           "delta_Trp..ng.ml.",                     "delta",  0.25,
+  "delta_KynTrp_log",    "delta_Kyn.Trp..molar.ratio...._log",    "delta",  0.25,
+  "delta_AA",            "delta_AA..uM._log",                     "delta",  0.25,
+  "delta_BA_log",        "delta_BA..uM._log",                     "delta",  0.25,
+  "delta_PA_log",        "delta_PA..uM._log",                     "delta",  0.25,
+  "delta_iVA_log",       "delta_iVA..uM._log",                    "delta",  0.25)
+stopifnot(all(metab_models$source_col %in% names(sample_data(ps_css_adj))))
+
+run_metab_microbe <- function(term, source_col, type) {
+  ps  <- if (type == "visit") ps_css_adj else ps_v1
+  otu <- as.data.frame(otu_table(ps))
+  sd  <- as.data.frame(as.matrix(sample_data(ps))) %>%
+    rownames_to_column("SampleID") %>%
+    filter(!is.na(.data[[source_col]]))
+  if (type == "visit") {
+    sd <- sd %>% group_by(SUBJECT_ID) %>% filter(all(c("1", "3") %in% as.character(visit))) %>% ungroup()
+  }
+  sd <- sd %>%
+    column_to_rownames("SampleID") %>%
+    mutate(!!term := as.numeric(.data[[source_col]]),
+           visit = as.factor(visit),
+           age_base = as.numeric(age_base),
+           BMI_base = as.numeric(BMI_base),
+           sex_at_birth = as.factor(sex_at_birth))
+
+  covars <- c("BMI_base", "age_base", "sex_at_birth")
+  if (type == "visit") {
+    meta  <- dplyr::select(sd, SUBJECT_ID, visit, all_of(term), age_base, BMI_base, sex_at_birth)
+    fixed <- c("visit", term, covars); rand <- "SUBJECT_ID"
+  } else {
+    meta  <- dplyr::select(sd, all_of(term), age_base, BMI_base, sex_at_birth)
+    fixed <- c(term, covars); rand <- NULL
+  }
+
+  out <- here("Output", "MaAsLin2_metab_microbe", term)
+  set.seed(12345)
+  Maaslin2(input_data = otu[, rownames(meta), drop = FALSE], input_metadata = meta, output = out,
+           fixed_effects = fixed, random_effects = rand,
+           min_abundance = 0, min_prevalence = 0, max_significance = 0.5,
+           normalization = "NONE", transform = "LOG", plot_heatmap = FALSE, plot_scatter = FALSE)
+  read_tsv(file.path(out, "all_results.tsv"), show_col_types = FALSE) %>% filter(metadata == term)
+}
+
+metab_lollipop <- function(sig, q_cut, y_lab = "Estimate", x_lab = "Species") {
+  if (nrow(sig) == 0) return(NULL)
+  sig %>%
+    arrange(coef) %>%
+    mutate(feature = factor(feature, levels = feature)) %>%
+    ggplot(aes(x = feature, y = coef)) +
+    geom_segment(aes(xend = feature, y = 0, yend = coef), color = "gray") +
+    geom_point(aes(color = qval), size = 7) +
+    coord_flip() +
+    theme_bw() +
+    labs(x = x_lab, y = y_lab) +
+    scale_color_gradient(low = "orange2", high = "dodgerblue2", limits = c(0, q_cut)) +
+    theme(axis.text = element_text(color = "black", size = 11))
+}
+
+metab_microbe_results <- pmap(metab_models %>% dplyr::select(term, source_col, type), run_metab_microbe) %>%
+  set_names(metab_models$term)
+
+metab_microbe_sig <- map2(metab_microbe_results, metab_models$q_cut, ~ filter(.x, qval < .y))
+metab_microbe_plots <- map2(metab_microbe_sig, metab_models$q_cut, metab_lollipop)
+
+map_int(metab_microbe_sig, nrow)          # number of significant taxa per model
+# e.g. metab_microbe_plots[["QA_log"]]
+```
+
+# 6. Metabolite ~ pain (MaAsLin2, no covariates, random intercept per subject)
+
+Subjects with complete metabolite panels at both visits only.
+```{r}
+sample_data_all <- as.data.frame(as.matrix(sample_data(ps_css_adj)))
+
+kynurenine_cols <- c("QA..ng.ml._log", "X3HK..ng.ml._log", "Neopterin..ng.ml._log",
+                     "Seratonin..ng.ml.", "KynA..ng.ml._log", "Kyn..ng.ml._log", "Trp..ng.ml.")
+scfa_cols <- c("PA..uM.", "BA..uM.", "iVA..uM.", "AA..uM.")   # raw; LOG-transformed inside MaAsLin2
+
+prep_metabolite_data <- function(sample_data, metabolite_cols) {
+  metabolite_data <- sample_data[, metabolite_cols, drop = FALSE] %>% mutate(across(everything(), as.numeric))
+  complete <- complete.cases(metabolite_data)
+
+  subjects_both_visits <- sample_data %>%
+    mutate(visit = as.numeric(visit), complete = complete) %>%
+    filter(complete) %>%
+    group_by(SUBJECT_ID) %>%
+    summarise(n_visits = n_distinct(visit), n_samples = n(), .groups = "drop") %>%
+    filter(n_visits == 2, n_samples == 2) %>%
+    pull(SUBJECT_ID)
+
+  keep <- sample_data$SUBJECT_ID %in% subjects_both_visits & complete
+  sd_out <- sample_data[keep, , drop = FALSE]
+  list(sample_data = sd_out,
+       metabolite_data_t = as.data.frame(t(metabolite_data[keep, , drop = FALSE]))[, rownames(sd_out), drop = FALSE])
+}
+
+kyn_prepped  <- prep_metabolite_data(sample_data_all, kynurenine_cols)
+scfa_prepped <- prep_metabolite_data(sample_data_all, scfa_cols)
+c(kyn_subjects  = n_distinct(kyn_prepped$sample_data$SUBJECT_ID),
+  scfa_subjects = n_distinct(scfa_prepped$sample_data$SUBJECT_ID))
+
+run_metab_pain <- function(prepped, predictor, transform, out_name) {
+  meta <- prepped$sample_data %>%
+    mutate(visit = factor(visit), SUBJECT_ID = as.factor(SUBJECT_ID),
+           P57_Pain = as.numeric(PROMIS.57...Pain.Interference_TScore),
+           Pain_group = relevel(as.factor(group_PROMIS.57...Pain.Interference_TScore), ref = "NPI")) %>%
+    dplyr::select(SUBJECT_ID, visit, all_of(predictor))
+  fixed <- if (predictor == "P57_Pain") c("P57_Pain", "visit") else "Pain_group"
+  out <- here("Output", out_name)
+  set.seed(12345)
+  Maaslin2(input_data = prepped$metabolite_data_t, input_metadata = meta, output = out,
+           fixed_effects = fixed, random_effects = "SUBJECT_ID",
+           min_abundance = 0, min_prevalence = 0, max_significance = 1,
+           normalization = "NONE", transform = transform, plot_heatmap = FALSE, plot_scatter = FALSE)
+  read_tsv(file.path(out, "all_results.tsv"), show_col_types = FALSE) %>%
+    filter(grepl(paste0("^", predictor), metadata))
+}
+
+clean_metab_names <- function(x) {
+  x %>% gsub("\\.(ng\\.ml\\.|uM\\.)$", "", .) %>% gsub("^X(?=[0-9])", "", ., perl = TRUE)
+}
+```
+
+> CHANGED: the kynurenine ~ pain-group model now uses `transform = "NONE"`. Most kynurenine features
+> are already natural-log values; the old `transform = "LOG"` logged them a second time (and negative
+> logged values cannot be log-transformed). Kyn ~ continuous pain already used NONE.
+> SCFA models keep `LOG` because they use the raw SCFA columns.
+
+```{r}
+Maaslin_results_metab_kyn        <- run_metab_pain(kyn_prepped,  "P57_Pain",   "NONE", "MaAsLin2_metabolites_pain_kynurenine")
+Maaslin_results_metab_scfa       <- run_metab_pain(scfa_prepped, "P57_Pain",   "LOG",  "MaAsLin2_metabolites_pain_scfa")
+Maaslin_results_metab_group_kyn  <- run_metab_pain(kyn_prepped,  "Pain_group", "NONE", "MaAsLin2_metabolites_paingroup_kynurenine")
+Maaslin_results_metab_group_scfa <- run_metab_pain(scfa_prepped, "Pain_group", "LOG",  "MaAsLin2_metabolites_paingroup_scfa")
+
+plot_metab_pain <- function(res, y_lab) {
+  metab_lollipop(res %>% filter(qval < 0.25) %>% mutate(feature = clean_metab_names(feature)),
+                 q_cut = 0.25, y_lab = y_lab, x_lab = "Metabolite")
+}
+
+mas_metab_kyn        <- plot_metab_pain(Maaslin_results_metab_kyn,        "Estimate (Association with Pain)")
+mas_metab_scfa       <- plot_metab_pain(Maaslin_results_metab_scfa,       "Estimate (Association with Pain)")
+mas_metab_group_kyn  <- plot_metab_pain(Maaslin_results_metab_group_kyn,  "Estimate: PI vs NPI")
+mas_metab_group_scfa <- plot_metab_pain(Maaslin_results_metab_group_scfa, "Estimate: PI vs NPI")
+```

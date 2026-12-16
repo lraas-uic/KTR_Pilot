@@ -1,0 +1,727 @@
+---
+title: "03 - Microbiome Analysis (Fig 2A, Fig 2B, Fig S2)"
+output: html_notebook
+---
+
+Requires (from 02): `Output/Phyloseq_obj/KTR_ps_css_mmuphin.rds`
+
+Figures:
+
+* **Fig S2** `combined_shannonbray_plot` -> `Output/Figures/BrayCurtis_Shannon_combined.png`
+* **Fig 2A** `delta_beta_by_pain_group_violin` (+ Wilcoxon / adjusted lm)
+* **Fig 2B** `final_plot_microbes` (MaAsLin2: OTU ~ Pain and OTU ~ PainGroup)
+
+# 1. Libraries and data
+```{r}
+library(here)
+library(tidyverse)
+library(phyloseq)
+library(Maaslin2)
+library(patchwork)
+
+ps_css_adj <- readRDS(here("Output", "Phyloseq_obj", "KTR_ps_css_mmuphin.rds"))
+ps_css_adj
+```
+
+Shared helpers
+```{r}
+# sample metadata + PROMIS pain bins (Normal <55, Mild 55-60, Moderate/Severe >=60)
+make_pain_meta <- function(ps) {
+  data.frame(sample_data(ps), stringsAsFactors = FALSE) %>%
+    tibble::rownames_to_column("SampleID") %>%
+    mutate(pain_score   = as.numeric(PROMIS.57...Pain.Interference_TScore),
+           age_base     = as.numeric(age_base),
+           BMI_base     = as.numeric(BMI_base),
+           sex_at_birth = factor(sex_at_birth),
+           SUBJECT_ID   = factor(SUBJECT_ID),
+           pain_bin = case_when(pain_score < 55 ~ "Normal",
+                                pain_score >= 55 & pain_score < 60 ~ "Mild",
+                                pain_score >= 60 ~ "Moderate/Severe",
+                                TRUE ~ NA_character_),
+           pain_bin = factor(pain_bin, levels = c("Normal", "Mild", "Moderate/Severe")))
+}
+
+# mean Bray-Curtis distance from a sample to all OTHER samples in `comparison_samples`
+mean_dist_to <- function(sample_id, comparison_samples, bray_mat) {
+  comparison_samples <- setdiff(comparison_samples, sample_id)
+  if (length(comparison_samples) < 1) return(NA_real_)
+  mean(bray_mat[sample_id, comparison_samples], na.rm = TRUE)
+}
+
+# scatter of a diversity metric vs pain T-score, coloured by T-score, with lm line and p-value
+pain_scatter <- function(df, x, y, label, title, y_lab, x_breaks_by5 = TRUE,
+                         vlines = NULL, hjust = 1.1, vjust = 1.5) {
+  p <- ggplot(df, aes(x = .data[[x]], y = .data[[y]], color = .data[[x]])) +
+    geom_point(size = 5) +
+    stat_smooth(method = "lm", color = "black", linewidth = 1.2) +
+    scale_color_gradient(low = "#9ED8DB", high = "#D64045")
+  if (!is.null(vlines)) p <- p + geom_vline(xintercept = vlines, linetype = "dashed", color = "gray50")
+  if (x_breaks_by5) {
+    p <- p + scale_x_continuous(breaks = seq(floor(min(df[[x]], na.rm = TRUE) / 5) * 5,
+                                             ceiling(max(df[[x]], na.rm = TRUE) / 5) * 5, by = 5))
+  }
+  p +
+    annotate("text", x = Inf, y = Inf, label = label, hjust = hjust, vjust = vjust,
+             size = 7, color = "black") +
+    theme_minimal() +
+    theme(axis.text.x  = element_text(color = "black", size = 20),
+          axis.text.y  = element_text(color = "black", size = 20),
+          axis.title.x = element_text(color = "black", size = 24),
+          axis.title.y = element_text(color = "black", size = 24),
+          legend.title = element_text(color = "black", size = 18),
+          legend.text  = element_text(color = "black", size = 16),
+          plot.title   = element_text(color = "black", size = 24)) +
+    labs(x = "PROMIS-57 Pain Interference T-Score", y = y_lab, color = "T-Score", title = title)
+}
+```
+
+# 2. Fig S2 - Alpha and beta diversity vs pain, per visit
+
+All models: diversity ~ pain + age + BMI + sex (lm, one visit at a time).
+
+## 2.1 Shannon (alpha)
+```{r}
+shannon_by_visit <- function(ps) {
+  out <- estimate_richness(ps, split = TRUE, measures = "Shannon")
+  sd_ <- sample_data(ps)
+  out$PAIN_TScore <- as.numeric(sd_$PROMIS.57...Pain.Interference_TScore)
+  out$Age <- as.numeric(sd_$age_base)
+  out$Sex <- as.numeric(sd_$sex_at_birth)
+  out$BMI <- as.numeric(sd_$BMI_base)
+  out$Visit <- as.numeric(as.character(sd_$visit))
+  out
+}
+
+p_css_t1 <- subset_samples(ps_css_adj, visit == 1)
+p_css_t3 <- subset_samples(ps_css_adj, visit == 3)
+alpha.div1 <- shannon_by_visit(p_css_t1)
+alpha.div3 <- shannon_by_visit(p_css_t3)
+
+pval1 <- summary(lm(Shannon ~ PAIN_TScore + Age + BMI + Sex, data = alpha.div1))$coefficients["PAIN_TScore", "Pr(>|t|)"]
+pval3 <- summary(lm(Shannon ~ PAIN_TScore + Age + BMI + Sex, data = alpha.div3))$coefficients["PAIN_TScore", "Pr(>|t|)"]
+
+alpha.div1_plot <- pain_scatter(alpha.div1, "PAIN_TScore", "Shannon",
+                                label = paste0("\np = ", signif(pval1, 3)),
+                                title = "Before Transplant", y_lab = "Shannon Index",
+                                x_breaks_by5 = FALSE)
+alpha.div3_plot <- pain_scatter(alpha.div3, "PAIN_TScore", "Shannon",
+                                label = paste0("\np = ", signif(pval3, 2)),
+                                title = "After Transplant", y_lab = "Shannon Index")
+```
+
+## 2.1b Shannon before vs after transplant (same participants)
+2.1 tests whether Shannon tracks pain *within* a visit. This tests whether Shannon *changed* from pre- to
+post-transplant: Wilcoxon signed-rank tests on each participant's pair of values, overall and within each
+pain group, plus whether the change differs between groups.
+```{r}
+sd_alpha <- data.frame(sample_data(ps_css_adj)) %>%
+  tibble::rownames_to_column("SampleID") %>%
+  transmute(SampleID, SUBJECT_ID = as.character(SUBJECT_ID),
+            pain_group = factor(group_PROMIS.57...Pain.Interference_TScore, levels = c("NPI", "PI")))
+
+shannon_paired <- bind_rows(
+  alpha.div1 %>% tibble::rownames_to_column("SampleID") %>% transmute(SampleID, Shannon, visit = "V1"),
+  alpha.div3 %>% tibble::rownames_to_column("SampleID") %>% transmute(SampleID, Shannon, visit = "V3")) %>%
+  inner_join(sd_alpha, by = "SampleID") %>%
+  dplyr::select(-SampleID) %>%
+  pivot_wider(names_from = visit, values_from = Shannon) %>%
+  filter(!is.na(V1), !is.na(V3)) %>%
+  mutate(delta_shannon = V3 - V1)
+
+# n, median pre / post, median change, share of participants whose Shannon fell
+shannon_change_summary <- bind_rows(
+  shannon_paired %>% mutate(pain_group = "All"),
+  shannon_paired %>% filter(!is.na(pain_group)) %>% mutate(pain_group = as.character(pain_group))) %>%
+  group_by(pain_group) %>%
+  summarise(n = n(),
+            median_pre = median(V1), median_post = median(V3),
+            median_change = median(delta_shannon),
+            n_decreased = sum(delta_shannon < 0),
+            p_signed_rank = wilcox.test(V3, V1, paired = TRUE, exact = FALSE)$p.value,
+            .groups = "drop")
+shannon_change_summary
+
+# does the change differ between pain groups?
+wilcox.test(delta_shannon ~ pain_group, data = shannon_paired %>% filter(!is.na(pain_group)))
+```
+
+## 2.1c Figure - Shannon before vs after transplant by pain group
+Each line is one participant; boxes show median and IQR at each visit. Panel strips give the
+within-group Wilcoxon signed-rank p; the caption gives the PI vs NPI comparison of the change.
+```{r}
+shannon_between_p <- wilcox.test(delta_shannon ~ pain_group,
+                                 data = shannon_paired %>% filter(!is.na(pain_group)))$p.value
+fmt_p_short <- function(p) ifelse(p < 0.001, "p < 0.001", sprintf("p = %.3f", p))
+
+shannon_strip <- shannon_change_summary %>%
+  filter(pain_group %in% c("NPI", "PI")) %>%
+  mutate(label = sprintf("%s (n = %d)\nsigned-rank %s", pain_group, n, fmt_p_short(p_signed_rank)))
+shannon_strip_labels <- setNames(shannon_strip$label, shannon_strip$pain_group)
+
+shannon_long <- shannon_paired %>%
+  filter(!is.na(pain_group)) %>%
+  pivot_longer(c(V1, V3), names_to = "visit", values_to = "Shannon") %>%
+  mutate(visit = factor(visit, levels = c("V1", "V3"), labels = c("Pre-Transplant", "Post-Transplant")))
+
+shannon_change_plot <- ggplot(shannon_long, aes(x = visit, y = Shannon)) +
+  geom_boxplot(aes(fill = pain_group), width = 0.45, alpha = 0.45, outlier.shape = NA) +
+  geom_line(aes(group = SUBJECT_ID, color = pain_group), alpha = 0.6, linewidth = 0.5) +
+  geom_point(aes(fill = pain_group), shape = 21, size = 2.6, color = "black") +
+  facet_wrap(~ pain_group, labeller = as_labeller(shannon_strip_labels)) +
+  scale_fill_manual(values = c("PI" = "#D64045", "NPI" = "#9ED8DB"), guide = "none") +
+  scale_color_manual(values = c("PI" = "#B80F0A", "NPI" = "#2E7F86"), guide = "none") +
+  labs(x = NULL, y = "Shannon Index",
+       caption = sprintf("Change in Shannon, PI vs NPI: Wilcoxon rank-sum %s", fmt_p_short(shannon_between_p))) +
+  theme_bw() +
+  theme(axis.text = element_text(color = "black", size = 12),
+        axis.title = element_text(color = "black", size = 13),
+        strip.background = element_rect(fill = "white"),
+        strip.text = element_text(size = 11, lineheight = 1.1),
+        panel.grid.minor = element_blank(), panel.grid.major.x = element_blank())
+
+shannon_change_plot
+
+ggsave(here("Output", "Figures", "Shannon_pre_post_by_pain_group.pdf"),
+       plot = shannon_change_plot, width = 7, height = 4.5, units = "in")
+```
+
+## 2.2 Bray-Curtis within pain category (beta)
+For each sample: mean Bray-Curtis distance to the other samples in the same pain bin (same visit).
+```{r}
+within_bin_bray_for_visit <- function(ps_visit) {
+  ps_visit <- prune_samples(sample_sums(ps_visit) > 0, ps_visit)
+  meta <- make_pain_meta(ps_visit)
+  bray <- as.matrix(phyloseq::distance(ps_visit, method = "bray"))
+  meta$within_bin_bray <- map2_dbl(meta$SampleID, meta$pain_bin, function(id, bin) {
+    mean_dist_to(id, meta$SampleID[which(meta$pain_bin == bin)], bray)   # NA bin -> NA distance
+  })
+  meta
+}
+
+ps_v1 <- subset_samples(ps_css_adj, visit == 1)
+ps_v3 <- subset_samples(ps_css_adj, visit == 3)
+meta_v1 <- within_bin_bray_for_visit(ps_v1)
+meta_v3 <- within_bin_bray_for_visit(ps_v3)
+meta_v3 %>% count(pain_bin)
+
+fit_v1 <- lm(within_bin_bray ~ pain_score + age_base + BMI_base + sex_at_birth, data = meta_v1)
+fit_v3 <- lm(within_bin_bray ~ pain_score + age_base + BMI_base + sex_at_birth, data = meta_v3)
+summary(fit_v1); summary(fit_v3)
+
+bray_v1_plot <- pain_scatter(meta_v1, "pain_score", "within_bin_bray",
+                             label = paste0("p = ", signif(summary(fit_v1)$coefficients["pain_score", "Pr(>|t|)"], 2)),
+                             title = "Before Transplant", y_lab = "Within Pain Category Bray-Curtis Distance",
+                             vlines = c(55, 60), hjust = 1.05, vjust = 1.2)
+bray_v3_plot <- pain_scatter(meta_v3, "pain_score", "within_bin_bray",
+                             label = paste0("p = ", signif(summary(fit_v3)$coefficients["pain_score", "Pr(>|t|)"], 2)),
+                             title = "After Transplant", y_lab = "Within Pain Category Bray-Curtis Distance",
+                             vlines = c(55, 60), hjust = 1.02, vjust = 1.2)
+```
+
+## 2.3 Combine (Fig S2)
+```{r}
+strip_panel <- function(p) {
+  p + labs(x = NULL, y = NULL) +
+    theme(plot.title = element_blank(), axis.title.y = element_blank(),
+          plot.margin = margin(5, 5, 5, 0))
+}
+text_panel <- function(label, size = 7, angle = 0) {
+  ggplot() +
+    annotate("text", x = 1, y = 1, label = label, angle = angle, size = size,
+             fontface = "bold", lineheight = 0.9) +
+    xlim(0.8, 1.2) + ylim(0.8, 1.2) +
+    theme_void() + theme(plot.margin = margin(0, 0, 0, 0))
+}
+
+w <- c(0.18, 1, 1)
+header_row <- (ggplot() + theme_void()) + text_panel("Pre-Transplant") + text_panel("Post-Transplant") +
+  plot_layout(widths = w)
+top_row    <- text_panel("Shannon Index", angle = 90) + strip_panel(alpha.div1_plot) + strip_panel(alpha.div3_plot) +
+  plot_layout(widths = w)
+bottom_row <- text_panel("Mean Bray-Curtis Distance", angle = 90) + strip_panel(bray_v1_plot) + strip_panel(bray_v3_plot) +
+  plot_layout(widths = w)
+
+combined_shannonbray_plot <- header_row / top_row / bottom_row / text_panel("Pain Interference T-Score", size = 8) +
+  plot_layout(heights = c(0.08, 1, 1, 0.08))
+
+combined_shannonbray_plot
+
+ggsave(here("Output", "Figures", "BrayCurtis_Shannon_combined.png"),
+       plot = combined_shannonbray_plot, width = 15, height = 9, units = "in")
+```
+
+# 3. Fig 2A - Change in beta diversity by pain trajectory group
+
+Within-visit, within-pain-bin Bray-Curtis distance per sample, then Δ = V3 - V1 per subject.
+```{r}
+meta_bray <- make_pain_meta(ps_css_adj) %>% mutate(visit = factor(visit))
+bray_mat  <- as.matrix(phyloseq::distance(ps_css_adj, method = "bray"))
+
+meta_bray$within_bin_visit_bray <- pmap_dbl(
+  list(meta_bray$SampleID, meta_bray$pain_bin, meta_bray$visit),
+  function(id, bin, v) {
+    mean_dist_to(id, meta_bray$SampleID[which(meta_bray$pain_bin == bin & meta_bray$visit == v)], bray_mat)
+  })
+
+meta_bray %>% count(visit, pain_bin)
+
+delta_beta_df <- meta_bray %>%
+  dplyr::select(SUBJECT_ID, visit, within_bin_visit_bray, pain_score, delta_pain,
+                pain_group = group_PROMIS.57...Pain.Interference_TScore,
+                age_base, BMI_base, sex_at_birth) %>%
+  pivot_wider(id_cols = c(SUBJECT_ID, delta_pain, pain_group, age_base, BMI_base, sex_at_birth),
+              names_from = visit, values_from = c(within_bin_visit_bray, pain_score), names_prefix = "V") %>%
+  mutate(delta_beta   = within_bin_visit_bray_V3 - within_bin_visit_bray_V1,
+         pain_group   = factor(pain_group),
+         sex_at_birth = factor(sex_at_birth, levels = c(0, 1), labels = c("Male", "Female")))
+```
+
+```{r}
+delta_beta_by_pain_group_violin <- ggplot(delta_beta_df, aes(x = pain_group, y = delta_beta, fill = pain_group)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_violin(trim = FALSE, alpha = 0.65, color = "black") +
+  geom_boxplot(width = 0.15, outlier.shape = NA, alpha = 0.8) +
+  geom_jitter(shape = 21, width = 0.12, size = 3.5, alpha = 0.85) +
+  scale_fill_manual(values = c("PI" = "#D64045", "NPI" = "#9ED8DB")) +
+  theme_minimal() +
+  theme(axis.text.x  = element_text(color = "black", size = 16),
+        axis.text.y  = element_text(color = "black", size = 16),
+        axis.title.x = element_text(color = "black", size = 18, margin = margin(t = 10)),
+        axis.title.y = element_text(color = "black", size = 18, margin = margin(r = 10)),
+        legend.position = "none") +
+  labs(x = "Pain Trajectory Group",
+       y = "Δ Bray-Curtis Distance\nBefore Transplant - After Transplant")
+
+delta_beta_by_pain_group_violin
+```
+
+Fig 2A statistics: unadjusted Wilcoxon and covariate-adjusted lm
+```{r}
+wilcox.test(delta_beta ~ pain_group, data = delta_beta_df)
+
+delta_beta_lm <- lm(delta_beta ~ pain_group + age_base + BMI_base + sex_at_birth, data = delta_beta_df)
+summary(delta_beta_lm)
+```
+
+# 3b. Within-subject community change (requested by Stefan)
+
+Fig 2A is **not** the distance between a participant's own pre- and post-transplant samples. It is the
+change in each sample's mean distance to *other participants in the same pain bin*. This section adds
+the direct measures:
+
+1. **Paired Bray-Curtis**: BC(own V1, own V3) per participant; PI vs NPI (Wilcoxon + adjusted lm).
+   This is the formal between-group test of "how much did the community change".
+2. **PERMANOVA per group**: `dist ~ SUBJECT_ID + visit`, permutations restricted within participant
+   (paired design). Age/BMI/sex are constant within a participant, so the subject term already absorbs them.
+3. **PERMDISP per group**: does dispersion differ between visits? (tells you whether a PERMANOVA hit is
+   a shift in location or just a change in spread).
+4. **New Fig 2A candidates**: PCoA with each participant's V1 -> V3 arrow, by group; paired-distance box plot.
+
+```{r}
+library(vegan)
+library(permute)
+
+pain_group_col <- "group_PROMIS.57...Pain.Interference_TScore"
+
+# participants with both visits and a pain group
+meta_paired <- meta_bray %>%
+  filter(!is.na(.data[[pain_group_col]])) %>%
+  group_by(SUBJECT_ID) %>% filter(n_distinct(visit) == 2) %>% ungroup() %>%
+  mutate(pain_group = factor(.data[[pain_group_col]], levels = c("NPI", "PI")),
+         SUBJECT_ID = droplevels(factor(SUBJECT_ID)))
+```
+
+## 3b.1 Paired V1-V3 Bray-Curtis dissimilarity
+```{r}
+paired_bray <- meta_paired %>%
+  dplyr::select(SampleID, SUBJECT_ID, visit, pain_group, age_base, BMI_base, sex_at_birth) %>%
+  pivot_wider(id_cols = c(SUBJECT_ID, pain_group, age_base, BMI_base, sex_at_birth),
+              names_from = visit, values_from = SampleID, names_prefix = "S_V") %>%
+  mutate(paired_bray = bray_mat[cbind(as.character(S_V1), as.character(S_V3))])
+
+paired_bray_summary <- paired_bray %>%
+  group_by(pain_group) %>%
+  summarise(n = n(), mean = mean(paired_bray), sd = sd(paired_bray),
+            median = median(paired_bray), IQR = IQR(paired_bray), .groups = "drop")
+paired_bray_summary
+
+paired_bray_wilcox <- wilcox.test(paired_bray ~ pain_group, data = paired_bray)
+paired_bray_lm     <- lm(paired_bray ~ pain_group + age_base + BMI_base + sex_at_birth, data = paired_bray)
+paired_bray_wilcox
+summary(paired_bray_lm)
+```
+
+## 3b.2 PERMANOVA and PERMDISP within each pain group (V1 vs V3)
+```{r}
+visit_tests_in_group <- function(grp, nperm = 9999) {
+  m <- meta_paired %>% filter(pain_group == grp) %>% mutate(SUBJECT_ID = droplevels(SUBJECT_ID))
+  d <- as.dist(bray_mat[m$SampleID, m$SampleID])
+  set.seed(12345)
+  # paired design: visit labels are only swapped within a participant
+  # (with n participants there are 2^n such permutations; permute enumerates them all if fewer than nperm)
+  pmv <- adonis2(d ~ SUBJECT_ID + visit, data = m, by = "terms",
+                 permutations = how(nperm = nperm, blocks = m$SUBJECT_ID))
+  set.seed(12345)
+  bd <- betadisper(d, m$visit)
+  pd <- permutest(bd, permutations = how(nperm = nperm, blocks = m$SUBJECT_ID))
+  tibble(pain_group = grp, n_participants = nlevels(m$SUBJECT_ID),
+         permanova_R2 = pmv["visit", "R2"], permanova_F = pmv["visit", "F"], permanova_p = pmv["visit", "Pr(>F)"],
+         permdisp_F = pd$tab["Groups", "F"], permdisp_p = pd$tab["Groups", "Pr(>F)"],
+         mean_dist_to_centroid_V1 = mean(bd$distances[m$visit == "1"]),
+         mean_dist_to_centroid_V3 = mean(bd$distances[m$visit == "3"]))
+}
+
+visit_permanova_by_group <- map_dfr(c("NPI", "PI"), visit_tests_in_group)
+visit_permanova_by_group
+write.csv(visit_permanova_by_group, here("Output", "permanova_permdisp_visit_by_group.csv"), row.names = FALSE)
+```
+
+> A significant visit effect in PI but not NPI is **not by itself** evidence that the groups differ
+> (NPI also has twice the participants, so the two tests have different power). The between-group
+> comparison is the paired-distance test in 3b.1.
+
+## 3b.3 Candidate figure panels
+```{r}
+pc_all <- cmdscale(as.dist(bray_mat), k = 2, eig = TRUE)
+pc_var <- round(100 * pc_all$eig[1:2] / sum(pc_all$eig[pc_all$eig > 0]), 1)
+
+pcoa_paired <- tibble(SampleID = rownames(pc_all$points),
+                      PC1 = pc_all$points[, 1], PC2 = pc_all$points[, 2]) %>%
+  inner_join(meta_paired %>% dplyr::select(SampleID, SUBJECT_ID, visit, pain_group), by = "SampleID")
+
+arrows_df <- pcoa_paired %>%
+  dplyr::select(SUBJECT_ID, pain_group, visit, PC1, PC2) %>%
+  pivot_wider(names_from = visit, values_from = c(PC1, PC2))
+
+fmt_p_lab <- function(p) ifelse(p < 0.001, "p < 0.001", sprintf("p = %.3f", p))
+
+# statistics go in the facet strips, so they never sit on top of data points
+strip_text <- visit_permanova_by_group %>%
+  mutate(strip = sprintf("%s (n = %d)\nPERMANOVA R² = %.3f, %s\nPERMDISP %s",
+                         pain_group, n_participants, permanova_R2, fmt_p_lab(permanova_p), fmt_p_lab(permdisp_p)))
+strip_labels <- setNames(strip_text$strip, strip_text$pain_group)
+
+pcoa_trajectory_plot <- ggplot(pcoa_paired, aes(PC1, PC2)) +
+  geom_segment(data = arrows_df, aes(x = PC1_1, y = PC2_1, xend = PC1_3, yend = PC2_3, color = pain_group),
+               arrow = arrow(length = unit(0.18, "cm"), type = "closed"), linewidth = 0.6) +
+  geom_point(aes(shape = visit, fill = pain_group), size = 2.5, color = "black") +
+  facet_wrap(~ pain_group, labeller = as_labeller(strip_labels)) +
+  scale_color_manual(values = c("PI" = "#B80F0A", "NPI" = "#2E7F86"), guide = "none") +   # darker than the fills so arrows show
+  scale_fill_manual(values = c("PI" = "#D64045", "NPI" = "#9ED8DB"), guide = "none") +
+  scale_shape_manual(values = c("1" = 21, "3" = 24), labels = c("Pre-Transplant", "Post-Transplant"), name = NULL) +
+  labs(x = paste0("PCoA1 (", pc_var[1], "%)"), y = paste0("PCoA2 (", pc_var[2], "%)")) +
+  theme_bw() +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank(),
+        strip.background = element_rect(fill = "white"), strip.text = element_text(size = 10, lineheight = 1.1))
+
+# Bray-Curtis is bounded 0-1 and n is small (PI n = 9): box + every point, no violin
+# (an untrimmed violin smooths past 0 and 1 and invents a shape the data can't support)
+paired_n <- paired_bray %>% count(pain_group)
+paired_bray_plot <- ggplot(paired_bray, aes(x = pain_group, y = paired_bray, fill = pain_group)) +
+  geom_boxplot(width = 0.5, outlier.shape = NA, alpha = 0.5) +
+  geom_point(shape = 21, size = 3, position = position_jitter(width = 0.08, height = 0, seed = 1)) +
+  annotate("text", x = 1.5, y = 1.04, size = 4,
+           label = sprintf("Wilcoxon %s; adjusted* %s", fmt_p_lab(paired_bray_wilcox$p.value),
+                           fmt_p_lab(coef(summary(paired_bray_lm))["pain_groupPI", "Pr(>|t|)"]))) +
+  scale_x_discrete(labels = setNames(paste0(paired_n$pain_group, "\n(n = ", paired_n$n, ")"), paired_n$pain_group)) +
+  scale_y_continuous(limits = c(0, 1.08), breaks = seq(0, 1, 0.25)) +
+  scale_fill_manual(values = c("PI" = "#D64045", "NPI" = "#9ED8DB")) +
+  labs(x = NULL, y = "Bray-Curtis dissimilarity\n(own pre- vs post-transplant sample)",
+       caption = "*linear model adjusted for age, BMI and sex") +
+  theme_minimal() +
+  theme(legend.position = "none", axis.text = element_text(color = "black", size = 13),
+        axis.title = element_text(color = "black", size = 13), panel.grid.minor = element_blank())
+
+pcoa_trajectory_plot
+paired_bray_plot
+```
+
+## 3b.4 Sensitivity check for the old Fig 2A
+Same calculation as Fig 2A, but each sample's peers are the other participants in the same **pain group**
+(PI / NPI) at that visit, not the same pain **category**. Group membership is fixed across visits, so each
+person is compared with the same people before and after transplant. If the PI vs NPI difference survives
+(old result p = 0.02), category reassignment was not what drove it.
+```{r}
+meta_bray$within_group_visit_bray <- pmap_dbl(
+  list(meta_bray$SampleID, meta_bray[[pain_group_col]], meta_bray$visit),
+  function(id, g, v) {
+    if (is.na(g)) return(NA_real_)
+    mean_dist_to(id, meta_bray$SampleID[which(meta_bray[[pain_group_col]] == g & meta_bray$visit == v)], bray_mat)
+  })
+
+delta_fixed_peers <- meta_bray %>%
+  filter(!is.na(.data[[pain_group_col]])) %>%
+  dplyr::select(SUBJECT_ID, visit, within_group_visit_bray, pain_group = all_of(pain_group_col),
+                age_base, BMI_base, sex_at_birth) %>%
+  pivot_wider(names_from = visit, values_from = within_group_visit_bray, names_prefix = "V") %>%
+  filter(!is.na(V1), !is.na(V3)) %>%
+  mutate(delta = V3 - V1, pain_group = factor(pain_group, levels = c("NPI", "PI")))
+
+delta_fixed_peers %>% group_by(pain_group) %>%
+  summarise(n = n(), mean_delta = mean(delta), sd = sd(delta), median = median(delta), .groups = "drop")
+
+wilcox.test(delta ~ pain_group, data = delta_fixed_peers)
+delta_fixed_lm <- lm(delta ~ pain_group + age_base + BMI_base + sex_at_birth, data = delta_fixed_peers)
+summary(delta_fixed_lm)
+
+# side by side with the original (category-based) values
+compare_2A <- delta_beta_df %>%
+  dplyr::select(SUBJECT_ID, delta_beta) %>%
+  inner_join(delta_fixed_peers %>% dplyr::select(SUBJECT_ID, pain_group, delta_fixed = delta), by = "SUBJECT_ID")
+cor.test(compare_2A$delta_beta, compare_2A$delta_fixed, method = "spearman")
+```
+
+Permutation p-value (use this one). The deltas above are not independent: each is an average of
+distances to the other members of the same group, so one unusual sample moves every group-mate's value,
+and the Wilcoxon / lm p-values are too small. Here PI / NPI labels are shuffled across participants
+(each participant keeps both samples), the whole statistic is recomputed, and the observed
+PI - NPI difference in mean delta is compared with that null distribution.
+```{r}
+subj_info <- delta_fixed_peers %>% transmute(SUBJECT_ID = as.character(SUBJECT_ID), pain_group = as.character(pain_group))
+mb   <- meta_bray %>% filter(as.character(SUBJECT_ID) %in% subj_info$SUBJECT_ID)
+D    <- bray_mat[mb$SampleID, mb$SampleID]
+vis  <- as.character(mb$visit)
+subj <- as.character(mb$SUBJECT_ID)
+same_visit <- outer(vis, vis, "==")
+
+# PI minus NPI difference in mean delta (V3 - V1 within-group distance) for a given labelling
+fixed_peer_stat <- function(lab) {
+  g <- lab[subj]
+  peers <- outer(g, g, "==") & same_visit
+  diag(peers) <- FALSE
+  wb <- rowSums(D * peers) / rowSums(peers)
+  d  <- tapply(ifelse(vis == "3", wb, -wb), subj, sum)
+  grp <- lab[names(d)]
+  mean(d[grp == "PI"]) - mean(d[grp == "NPI"])
+}
+
+obs_lab  <- setNames(subj_info$pain_group, subj_info$SUBJECT_ID)
+obs_stat <- fixed_peer_stat(obs_lab)
+# sanity check: should match the unadjusted difference in delta_fixed_peers
+# (it only differs if some participant has a pain group at one visit but not the other)
+obs_check <- with(delta_fixed_peers, mean(delta[pain_group == "PI"]) - mean(delta[pain_group == "NPI"]))
+if (!isTRUE(all.equal(obs_stat, obs_check))) warning("Permutation statistic (", round(obs_stat, 4),
+  ") differs from delta_fixed_peers (", round(obs_check, 4), "): check for participants with a pain group at only one visit")
+
+set.seed(12345)
+perm_stats <- replicate(9999, fixed_peer_stat(setNames(sample(subj_info$pain_group), subj_info$SUBJECT_ID)))
+p_perm_fixed_peers <- (1 + sum(abs(perm_stats) >= abs(obs_stat))) / (1 + length(perm_stats))
+
+c(observed_difference = obs_stat, permutation_p = p_perm_fixed_peers)
+hist(perm_stats, breaks = 50, main = "Null distribution (shuffled PI/NPI labels)", xlab = "PI - NPI mean delta")
+abline(v = obs_stat, col = "#D64045", lwd = 2)
+```
+
+## 3b.5 PERMANOVA: PI vs NPI at each visit
+Do PI and NPI communities differ (1) before transplant and (2) after transplant? One sample per
+participant per test, so samples are permuted freely. Run unadjusted and adjusted for baseline age,
+BMI and sex (pain group entered last), each with PERMDISP. The groups are unbalanced (18 vs 9): if the
+smaller group is the more dispersed one, PERMANOVA p-values run too small, so read the two together.
+
+The earlier pain group x visit models (participant term + restricted permutations) are kept below,
+commented out. The interaction reported in the paper is Bea's model in 3b.6.
+
+```{r}
+covars <- c("age_base", "BMI_base", "sex_at_birth")
+
+meta_int <- meta_paired %>%
+  filter(if_all(all_of(covars), ~ !is.na(.x))) %>%
+  group_by(SUBJECT_ID) %>% filter(n() == 2) %>% ungroup() %>%      # keep complete pairs only
+  mutate(SUBJECT_ID = droplevels(factor(SUBJECT_ID)),
+         visit = factor(visit, levels = c("1", "3"))) %>%
+  arrange(SUBJECT_ID, visit)                                        # plots must be in the same order for whole-plot permutation
+d_int <- as.dist(bray_mat[meta_int$SampleID, meta_int$SampleID])
+table(meta_int$pain_group, meta_int$visit)
+
+# --- 1 & 2: PI vs NPI within each visit -------------------------------------------
+group_test_at_visit <- function(v, adjust, nperm = 9999) {
+  m <- meta_int %>% filter(visit == v)
+  d <- as.dist(bray_mat[m$SampleID, m$SampleID])
+  f <- if (adjust) d ~ age_base + BMI_base + sex_at_birth + pain_group else d ~ pain_group
+  set.seed(12345)
+  pmv <- adonis2(f, data = m, by = "terms", permutations = nperm)
+  set.seed(12345)
+  bd <- betadisper(d, m$pain_group)            # PERMDISP has no covariates, so it is the same either way
+  pd <- permutest(bd, permutations = nperm)
+  tibble(comparison = paste0("PI vs NPI, ", ifelse(v == "1", "pre-transplant", "post-transplant")),
+         covariates = ifelse(adjust, "age + BMI + sex", "none"),
+         term = "pain_group", n_samples = nrow(m),
+         R2 = pmv["pain_group", "R2"], F = pmv["pain_group", "F"], p = pmv["pain_group", "Pr(>F)"],
+         permdisp_p = pd$tab["Groups", "Pr(>F)"],
+         dist_to_centroid_NPI = mean(bd$distances[m$pain_group == "NPI"]),
+         dist_to_centroid_PI  = mean(bd$distances[m$pain_group == "PI"]))
+}
+permanova_by_visit <- expand_grid(v = c("1", "3"), adjust = c(FALSE, TRUE)) %>%
+  pmap_dfr(group_test_at_visit)
+
+# ===== ARCHIVED: earlier pain group x visit models (replaced by 3b.6) =====
+# # --- 3: group x visit interaction ---------------------------------------------------
+# # (a) within-participant terms (visit, group x visit): visit labels permuted within participant;
+# #     the participant term absorbs everything constant within a person (group, age, BMI, sex)
+# set.seed(12345)
+# int_within <- adonis2(d_int ~ SUBJECT_ID + visit + visit:pain_group, data = meta_int, by = "terms",
+#                       permutations = how(nperm = 9999, blocks = meta_int$SUBJECT_ID))
+
+# # (b) between-participant term (pain group): whole participants permuted, visits kept together.
+# #     Run with and without age/BMI/sex. (The within-participant terms in (a) don't change:
+# #     the participant term already absorbs anything constant within a person.)
+# between_perm <- function() how(nperm = 9999,
+#                                plots = Plots(strata = meta_int$SUBJECT_ID, type = "free"),
+#                                within = Within(type = "none"))
+# set.seed(12345)
+# int_between_unadj <- adonis2(d_int ~ visit + pain_group, data = meta_int, by = "terms",
+#                              permutations = between_perm())
+# set.seed(12345)
+# int_between <- adonis2(d_int ~ age_base + BMI_base + sex_at_birth + visit + pain_group, data = meta_int,
+#                        by = "terms", permutations = between_perm())
+# int_within
+# int_between_unadj
+# int_between
+
+# # (c) PERMDISP for the interaction model: dispersion across the four group x visit cells
+# #     (NPI pre, NPI post, PI pre, PI post). Whole participants are shuffled between groups and
+# #     visits are swapped within participant, so the pairing is respected.
+# cell <- interaction(meta_int$pain_group, meta_int$visit, sep = "_V")
+# set.seed(12345)
+# bd_int <- betadisper(d_int, cell)
+# pd_int <- permutest(bd_int, permutations = how(nperm = 9999,
+#                                                plots = Plots(strata = meta_int$SUBJECT_ID, type = "free"),
+#                                                within = Within(type = "free")))
+# pd_int
+# dist_to_centroid_by_cell <- tapply(bd_int$distances, cell, mean)
+# dist_to_centroid_by_cell
+
+# term_row <- function(fit, row, label, cov) {
+#   tibble(comparison = "Pain group x visit model (all samples)", covariates = cov, term = label,
+#          n_samples = nrow(meta_int),
+#          R2 = fit[row, "R2"], F = fit[row, "F"], p = fit[row, "Pr(>F)"],
+#          permdisp_p = pd_int$tab["Groups", "Pr(>F)"])   # one PERMDISP for the whole model (4 cells)
+# }
+# permanova_interaction <- bind_rows(
+#   term_row(int_between_unadj, "pain_group", "pain_group (between participants)", "none"),
+#   term_row(int_between,       "pain_group", "pain_group (between participants)", "age + BMI + sex"),
+#   term_row(int_within, "visit",            "visit (within participants)", "participant (absorbs age, BMI, sex)"),
+#   term_row(int_within, "visit:pain_group", "pain_group x visit",          "participant (absorbs age, BMI, sex)"))
+
+permanova_by_visit
+write.csv(permanova_by_visit, here("Output", "permanova_PI_vs_NPI_by_visit.csv"), row.names = FALSE)
+```
+
+## 3b.6 Pain group x visit interaction (Bea's model)
+All 54 samples (27 participants x 2 visits). Indicator variables: `dummy_group` (PI = 1),
+`dummy_visit` (post-transplant = 1) and their product `dummy_int` (PI post-transplant = 1).
+Model: `dissimilarity ~ dummy_int + dummy_group + dummy_visit + age + BMI + sex`, sequential terms
+(`by = "terms"`), 9,999 unrestricted permutations. Because `dummy_int` is entered first, its row compares
+PI post-transplant samples with all other group-visit combinations. Reported in the paper as the
+interaction term (Figure 2B caption, Table S1).
+```{r}
+meta_int <- meta_int %>%
+  mutate(dummy_group = as.numeric(pain_group == "PI"),        # 1 = PI, 0 = NPI
+         dummy_visit = as.numeric(visit == "3"),              # 1 = post-transplant, 0 = pre
+         dummy_int   = dummy_group * dummy_visit)             # 1 = PI post-transplant only
+
+count(meta_int, pain_group, visit, dummy_int)                 # dummy_int should be 1 only for PI / visit 3 (n = 9)
+
+set.seed(12345)
+int_bea <- adonis2(d_int ~ dummy_int + dummy_group + dummy_visit + age_base + BMI_base + sex_at_birth,
+                   data = meta_int, by = "terms", permutations = 9999)
+int_bea
+
+permanova_interaction_bea <- as.data.frame(int_bea) %>%
+  tibble::rownames_to_column("term") %>%
+  rename(p = `Pr(>F)`)
+permanova_interaction_bea
+write.csv(permanova_interaction_bea, here("Output", "permanova_interaction_bea.csv"), row.names = FALSE)
+```
+
+# 4. Fig 2B - MaAsLin2 species models
+
+Both: LOG transform, no normalization (already CSS + MMUPHin), random intercept per subject,
+covariates visit + BMI + age + sex.
+
+```{r}
+otu_data <- as.data.frame(otu_table(ps_css_adj))
+sd_all   <- as.data.frame(as.matrix(sample_data(ps_css_adj)))
+```
+
+## 4.1 OTU ~ Pain + Visit + covariates + (1 | Participant)
+```{r}
+sample_data_p1 <- sd_all %>%
+  mutate(visit = as.numeric(visit),
+         P57_Pain = as.numeric(PROMIS.57...Pain.Interference_TScore),
+         age_base = as.numeric(age_base),
+         BMI_base = as.numeric(BMI_base),
+         sex_at_birth = as.factor(sex_at_birth)) %>%
+  dplyr::select(SUBJECT_ID, visit, P57_Pain, age_base, BMI_base, sex_at_birth)
+
+set.seed(12345)
+results_p1 <- Maaslin2(
+  input_data = otu_data, input_metadata = sample_data_p1,
+  output = here("Output", "MaAsLin2_p1"),
+  fixed_effects = c("P57_Pain", "visit", "BMI_base", "age_base", "sex_at_birth"),
+  random_effects = "SUBJECT_ID",
+  min_abundance = 0, min_prevalence = 0, max_significance = 1,
+  normalization = "NONE", transform = "LOG",
+  plot_heatmap = FALSE, plot_scatter = FALSE)
+```
+
+## 4.2 OTU ~ PainGroup + Visit + covariates + (1 | Participant)
+NPI (the larger, low-pain group) is the reference level.
+```{r}
+sample_data_p2 <- sd_all %>%
+  mutate(Pain_group = relevel(as.factor(group_PROMIS.57...Pain.Interference_TScore), ref = "NPI"),
+         visit = as.numeric(visit),
+         age_base = as.numeric(age_base),
+         BMI_base = as.numeric(BMI_base),
+         sex_at_birth = as.factor(sex_at_birth)) %>%
+  dplyr::select(visit, Pain_group, age_base, BMI_base, sex_at_birth, SUBJECT_ID)
+
+set.seed(12345)
+results_p2 <- Maaslin2(
+  input_data = otu_data, input_metadata = sample_data_p2,
+  output = here("Output", "MaAsLin2_p2"),
+  fixed_effects = c("Pain_group", "BMI_base", "age_base", "sex_at_birth", "visit"),
+  random_effects = "SUBJECT_ID",
+  min_abundance = 0, min_prevalence = 0, max_significance = 1,
+  normalization = "NONE", transform = "LOG",
+  plot_heatmap = FALSE, plot_scatter = FALSE)
+```
+
+## 4.3 Combined lollipop (Fig 2B)
+```{r}
+Maaslin_results_m1 <- read_tsv(here("Output", "MaAsLin2_p1", "all_results.tsv"), show_col_types = FALSE)
+Maaslin_results_m2 <- read_tsv(here("Output", "MaAsLin2_p2", "all_results.tsv"), show_col_types = FALSE)
+
+microbe_plot_df <- bind_rows(
+  Maaslin_results_m1 %>% filter(metadata == "P57_Pain",   qval < 0.25) %>% mutate(Model = "Pain Severity"),
+  Maaslin_results_m2 %>% filter(metadata == "Pain_group", qval < 0.25) %>% mutate(Model = "Pain Group")) %>%
+  mutate(Feature = feature) %>%
+  arrange(Model, coef) %>%
+  mutate(Feature_clean = Feature %>% str_replace_all("\\.+", " ") %>% str_replace_all("_", " ") %>% str_wrap(width = 40),
+         Feature_clean = factor(Feature_clean, levels = unique(Feature_clean)),
+         Model = factor(Model, levels = c("Pain Severity", "Pain Group")))
+
+y_min <- floor(min(c(microbe_plot_df$coef, 0)))
+y_max <- ceiling(max(c(microbe_plot_df$coef, 0)))
+
+final_plot_microbes <- ggplot(microbe_plot_df, aes(x = Feature_clean, y = coef)) +
+  geom_segment(aes(xend = Feature_clean, y = 0, yend = coef), color = "gray") +
+  geom_point(aes(color = qval), size = 5) +
+  coord_flip() +
+  scale_y_continuous(limits = c(y_min, y_max), breaks = seq(y_min, y_max, by = 1)) +
+  facet_grid(Model ~ ., scales = "free_y", space = "free_y") +
+  scale_color_gradient(low = "#D64045", high = "#9ED8DB", limits = c(0, 0.25), name = "q-value") +
+  theme_bw() +
+  labs(x = "Species", y = "Estimate") +
+  theme(axis.text.x = element_text(color = "black", size = 14),
+        axis.text.y = element_text(color = "black", size = 14, lineheight = 0.9),
+        strip.text  = element_text(size = 14, face = "bold"),
+        legend.position = "right",
+        panel.grid.minor = element_blank())
+
+final_plot_microbes
+
+# NEW: the old script never saved this version; adjust size to match the submitted figure
+ggsave(here("Output", "Figures", "Fig2B_final_plot_microbes.pdf"),
+       plot = final_plot_microbes, width = 8, height = 7, units = "in")
+```
